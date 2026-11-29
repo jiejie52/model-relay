@@ -104,7 +104,41 @@ def serialize_wire(payload: dict[str, Any], *, system_instruction_first: bool = 
     return canonical_json_bytes(canonical)
 
 
-def freeze_history_turn(entry: dict[str, Any]) -> dict[str, Any]:
+def validate_interactions_steps(steps: Any, *, required_signatures=()) -> None:
+    """Check native step structure and signature evidence without altering it."""
+    if not isinstance(steps, list) or not steps:
+        raise ValueError("Interactions history requires a nonempty steps array")
+    pending_calls = set()
+    function_calls = set()
+    for index, step in enumerate(steps):
+        kind = step.get("type") if isinstance(step, dict) else None
+        if not isinstance(kind, str) or not kind.strip():
+            raise ValueError(f"Interactions step {index} has no valid type")
+        if kind == "thought" or kind in required_signatures or "signature" in step:
+            signature = step.get("signature")
+            if not isinstance(signature, str) or not signature.strip():
+                raise ValueError(f"Interactions step {index} has no valid signature")
+        if kind == "thought" and "summary" in step and not isinstance(step["summary"], list):
+            raise ValueError(f"Interactions thought step {index} has an invalid summary")
+        if kind == "function_call":
+            call_id = step.get("id")
+            if not isinstance(call_id, str) or not call_id.strip() or call_id in function_calls:
+                raise ValueError(f"Interactions function call at step {index} has an invalid ID")
+            name = step.get("name")
+            if not isinstance(name, str) or not name.strip() or not isinstance(step.get("arguments"), dict):
+                raise ValueError(f"Interactions function call at step {index} has invalid arguments or name")
+            function_calls.add(call_id)
+            pending_calls.add(call_id)
+        elif kind == "function_result":
+            call_id = step.get("call_id")
+            if not isinstance(call_id, str) or call_id not in pending_calls:
+                raise ValueError(f"Interactions function result at step {index} has no matching call")
+            pending_calls.remove(call_id)
+    if pending_calls:
+        raise ValueError("Interactions steps contain a client function call without its result")
+
+
+def freeze_history_turn(entry: dict[str, Any], *, validate_gemini_steps: bool = True) -> dict[str, Any]:
     """Freeze native turn blocks once; timestamps/request IDs never enter them.
 
     The existing transport_history is the authoritative immutable representation,
@@ -124,12 +158,11 @@ def freeze_history_turn(entry: dict[str, Any]) -> dict[str, Any]:
             blocks.append({"field": field, "semantic_hash": stable_hash(value),
                            "wire_sha256": stable_hash(value),
                            "raw_byte_size": len(canonical_json_bytes(value))})
-    if transport.get("kind") == "gemini_interactions":
-        steps = transport.get("interaction_model_steps") or transport.get("steps") or []
-        for s in steps:
-            if isinstance(s, dict) and s.get("type") == "thought" and "signature" in s:
-                if not s["signature"]:
-                    raise ValueError("Empty thought signature in gemini_interactions history")
+    if validate_gemini_steps and transport.get("kind") == "gemini_interactions":
+        steps = transport.get("interaction_model_steps", transport.get("steps"))
+        validate_interactions_steps(steps)
+        if "steps" in transport and transport["steps"] != steps:
+            raise ValueError("Interactions history has inconsistent native steps")
     frozen = {"format": "relay-frozen-turn/1", "transport_hash": stable_hash(transport), "blocks": blocks}
     prior = entry.get("_relay_context_freeze")
     if prior is not None and prior != frozen:
@@ -138,5 +171,5 @@ def freeze_history_turn(entry: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
-def freeze_history(history: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    return [freeze_history_turn(turn) for turn in history]
+def freeze_history(history: list[dict[str, Any]], *, validate_gemini_steps: bool = True) -> list[dict[str, Any]]:
+    return [freeze_history_turn(turn, validate_gemini_steps=validate_gemini_steps) for turn in history]

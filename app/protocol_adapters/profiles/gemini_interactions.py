@@ -11,11 +11,14 @@ from typing import Any
 import httpx
 
 from app.config import Settings
+from app.core.context_codec import validate_interactions_steps
 from app.observability.response_capture import safe_response_headers
 from app.protocol_adapters.base import ProviderHTTPError, ProviderRequestError
 from app.protocol_adapters.native_evidence import native_response_facts
 from app.protocol_adapters.v2_base import SealedDispatchBundle, StandardizedProviderResult
-from app.protocol_adapters.wire_projection.gemini_interactions_wire import project_gemini_interactions_payload
+from app.protocol_adapters.wire_projection.gemini_interactions_wire import (
+    interactions_user_echo_digest, project_gemini_interactions_payload, validate_interactions_user_echo,
+)
 from app.protocol_adapters.wire_projection.http_wire import decode_entity, observed_response_facts, read_raw_response
 from app.runtime.transport_guard import provider_transport
 
@@ -23,7 +26,7 @@ from app.runtime.transport_guard import provider_transport
 class GeminiInteractionsAdapter:
     """Gemini Interactions Adapter over Google official Interactions API."""
 
-    adapter_version = "gemini-interactions/1"
+    adapter_version = "gemini-interactions/2"
 
     def __init__(self, settings: Settings, *, connection=None, transport=None):
         if connection is None:
@@ -102,7 +105,7 @@ class GeminiInteractionsAdapter:
             decoded = decode_entity(raw, response_headers.get("content-encoding"))
             data = json.loads(decoded.decode("utf-8"))
         except Exception as exc:
-            raise ProviderHTTPError(
+            error = ProviderHTTPError(
                 status,
                 raw,
                 "Gemini interactions success response was not valid JSON",
@@ -111,38 +114,32 @@ class GeminiInteractionsAdapter:
                 request_id=self._request_id(response_headers),
                 response_headers=response_headers,
                 phase="gemini_interactions_parse",
-            ) from exc
-
-        if not isinstance(data, dict):
-            raise ProviderHTTPError(
-                status,
-                raw,
-                "Gemini interactions response must be a JSON object",
-                content_type=response_headers.get("content-type"),
-                content_encoding=response_headers.get("content-encoding"),
-                request_id=self._request_id(response_headers),
-                response_headers=response_headers,
-                phase="gemini_interactions_parse",
             )
+            error.unknown_completion = True
+            raise error from exc
 
-        # A 2xx transport response does not imply a completed generation.
-        # This synchronous adapter never polls, continues tools, or re-sends.
-        interaction_status = data.get("status")
-        if (interaction_status is not None and interaction_status != "completed") or data.get("error"):
-            exc = ProviderHTTPError(
-                status, raw, f"Gemini interaction did not complete (status={interaction_status!r})",
+        user_wire_digest = None
+        try:
+            steps = validate_interactions_completion(data, context.snapshot)
+            if any(step["type"] == "user_input" for step in steps):
+                user_wire_digest = interactions_user_echo_digest(context.snapshot, user_content)
+                validate_interactions_user_echo(steps, user_wire_digest)
+        except (InteractionsResultError, ValueError) as exc:
+            error = ProviderHTTPError(
+                status, raw, str(exc),
                 content_type=response_headers.get("content-type"),
                 content_encoding=response_headers.get("content-encoding"),
                 request_id=self._request_id(response_headers), response_headers=response_headers,
                 phase="gemini_interactions_status",
             )
-            exc.interaction_status = interaction_status
-            exc.unknown_completion = interaction_status not in (None, "completed", "failed", "cancelled", "incomplete")
-            raise exc
+            error.code = getattr(exc, "code", "GEMINI_INTERACTIONS_USER_ECHO_INVALID")
+            error.interaction_status = getattr(exc, "interaction_status", data.get("status") if isinstance(data, dict) else None)
+            error.unknown_completion = getattr(exc, "unknown_completion", False)
+            raise error from exc
 
         # store=false responses can legitimately omit the interaction ID.
-        response_id = str(data.get("id") or data.get("interaction_id") or "") or None
-        steps = data.get("steps") if isinstance(data.get("steps"), list) else []
+        interaction_status = data["status"]
+        response_id = interactions_response_id(data)
         text = extract_interactions_text(data)
 
         usage_meta = next((data[k] for k in ("usage", "usageMetadata", "usage_metadata")
@@ -172,6 +169,8 @@ class GeminiInteractionsAdapter:
             "model_content": {"role": "model", "parts": [{"text": text}]},
             "steps": steps,
         }
+        if user_wire_digest is not None:
+            transport_history["interaction_user_wire_digest"] = user_wire_digest
 
         observed = {
             "protocol": "gemini_interactions",
@@ -213,6 +212,62 @@ class GeminiInteractionsAdapter:
             if val:
                 return str(val)
         return None
+
+
+class InteractionsResultError(ProviderRequestError):
+    def __init__(self, code, message, *, status=None, unknown_completion=False):
+        super().__init__(code, message)
+        self.interaction_status = status
+        self.unknown_completion = unknown_completion
+
+
+def interactions_response_id(data):
+    identifier = data.get("id", data.get("interaction_id"))
+    if (not isinstance(identifier, str) or not identifier or identifier in {".", ".."}
+            or any(c.isspace() for c in identifier)
+            or ("interaction_id" in data and data["interaction_id"] != identifier)):
+        return None
+    return identifier
+
+
+def validate_interactions_completion(data, snapshot):
+    """Use provider evidence for both live responses and commit-only recovery."""
+    status = data.get("status") if isinstance(data, dict) else None
+    if status != "completed":
+        terminal_failure = status in ("failed", "cancelled", "incomplete")
+        raise InteractionsResultError(
+            "GEMINI_INTERACTIONS_INCOMPLETE" if terminal_failure else "GEMINI_INTERACTIONS_COMPLETION_UNPROVEN",
+            "Gemini interaction did not provide a completed result",
+            status=status, unknown_completion=not terminal_failure,
+        )
+    if data.get("error"):
+        raise InteractionsResultError("GEMINI_INTERACTIONS_RESULT_INVALID",
+                                      "Gemini returned an error with its completed status", status=status)
+
+    steps = data.get("steps")
+    rules = (snapshot.get("protocol_profile") or {}).get("continuation") or {}
+    try:
+        validate_interactions_steps(steps, required_signatures=rules.get("required_signed_steps") or ())
+    except ValueError as exc:
+        raise InteractionsResultError("CONTINUATION_NATIVE_STEP_INVALID", str(exc), status=status) from exc
+    modalities = (snapshot.get("effective_options") or {}).get("response_modalities") or ("text",)
+    if isinstance(modalities, str):
+        modalities = (modalities,)
+    available = set()
+    for step in steps:
+        if step["type"] != "model_output":
+            continue
+        content = step.get("content", step.get("text"))
+        if any(part.strip() for part in _content_texts(content)):
+            available.add("text")
+        for part in content if isinstance(content, list) else (content,):
+            if isinstance(part, dict) and part.get("type") in ("audio", "document", "image", "video"):
+                if any(isinstance(part.get(key), str) and part[key].strip() for key in ("data", "uri")):
+                    available.add(part["type"])
+    if any(str(modality).lower() not in available for modality in modalities):
+        raise InteractionsResultError("GEMINI_INTERACTIONS_OUTPUT_MISSING",
+                                      "Completed Gemini interaction lacks the requested model output", status=status)
+    return steps
 
 
 def _content_texts(content) -> list[str]:

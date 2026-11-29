@@ -5,12 +5,15 @@ import re
 import math
 from string import Formatter
 from urllib.parse import urlsplit
+from app.control_plane.continuation_contracts import (
+    GEMINI_INTERACTIONS_COMPLETION_EVIDENCE, GEMINI_INTERACTIONS_SINGLE_TURN,
+)
 from app.control_plane.definitions import ModelControlPlane
 from app.control_plane.governance.v2_import import DeclarationError, parse_v2_declarations
 from app.control_plane.governance.snapshot_compiler import _PROVIDER_NAMES, _MODALITIES, _THINKING
 from app.core.idempotency import stable_hash
 
-COMPILER_VERSION = 'relay-excel/10.10.0'
+COMPILER_VERSION = 'relay-excel/10.11.0'
 SUPPLY_OPTIONAL = ('供应组ID','允许租户','允许区域','最大活跃会话','预留预算上限','每会话预留预算')
 CONTINUATION_OPTIONAL = ('续接模式','锚点保留时长秒数','验证多轮补发')
 PROFILE_OPTIONAL = ('证据来源','预期计费层级','要求原生约束证据','思考参数剥离响应头','思考降级响应头','有效思考模式响应头')
@@ -323,7 +326,11 @@ def compile_workbook(content, settings):
             profile_identity.append('stateful')
         profile_id='excel-profile:'+stable_hash(profile_identity)[:20]
         if connection.protocol=='gemini_interactions':
-            profile_continuation={'anchor_class':'immutable_tree_anchor','request_anchor_field':'previous_interaction_id','response_anchor_field':'id','wire_endpoint':'/v1beta/interactions'}
+            profile_continuation = {
+                **profile.continuation,
+                'input_layout': GEMINI_INTERACTIONS_SINGLE_TURN,
+                'completion_evidence_version': GEMINI_INTERACTIONS_COMPLETION_EVIDENCE,
+            }
         elif connection.protocol=='responses':
             head_layout = (profile.metadata.get("instructions_layout")
                            or ("root_system_message" if urlsplit(connection.rest_base_url).hostname == "api.x.ai"

@@ -181,6 +181,12 @@ class RequestExecutionService:
             if current.get("provisional_output_object_id") and not error.get("provider_output_object_id"):
                 error["provider_output_object_id"] = current["provisional_output_object_id"]
         unknown = state == "dispatch_started" and not contract_failure
+        if state == "result_stored" and getattr(exc, "unknown_completion", False):
+            from app.protocol_adapters.profiles.gemini_interactions import InteractionsResultError
+
+            unknown = isinstance(exc, InteractionsResultError)
+            if unknown:
+                error["unknown_completion"] = True
         kwargs = dict(request_id=current["id"], session_id=current["session_id"], error=error,
                       status="indeterminate" if unknown else "failed", release_session=not unknown)
         if is_v3:

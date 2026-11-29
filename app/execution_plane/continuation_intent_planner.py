@@ -3,7 +3,9 @@ from __future__ import annotations
 
 from typing import Any
 
-from app.control_plane.continuation_contracts import IMPLEMENTED_CONTINUATION_PROTOCOLS
+from app.control_plane.continuation_contracts import (
+    GEMINI_INTERACTIONS_COMPLETION_EVIDENCE, IMPLEMENTED_CONTINUATION_PROTOCOLS,
+)
 from app.core.continuation_fingerprint import (
     CONTRACT_DRIVEN_HEAD,
     compute_parent_head_fingerprint,
@@ -169,6 +171,8 @@ class ContinuationIntentPlanner:
             chain = native_prefix_chain(head, visible_hist)
 
         topology = {
+            **({"completion_evidence_version": GEMINI_INTERACTIONS_COMPLETION_EVIDENCE}
+               if protocol == "gemini_interactions" else {}),
             "head_format": head_format,
             "context_policy": request_policy,
             "history_mode": str(session.get("history_mode") or "cumulative"),

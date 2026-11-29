@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 import logging
 from typing import Any
 
+from app.control_plane.continuation_contracts import GEMINI_INTERACTIONS_COMPLETION_EVIDENCE
 from app.core.continuation_fingerprint import (
     CONTRACT_DRIVEN_HEAD, continuation_head, continuation_material_references, native_prefix_chain,
 )
@@ -159,6 +160,13 @@ class ContinuationBinder:
             and topology.get("reusable_on_commit") is True
             and (placement is not None or not state.material_bindings)
         )
+        interactions_rules = (state.snapshot.get("protocol_profile") or {}).get("continuation") or {}
+        require_completion_evidence = (
+            state.snapshot.get("protocol") == "gemini_interactions"
+            and GEMINI_INTERACTIONS_COMPLETION_EVIDENCE in (
+                interactions_rules.get("completion_evidence_version"), topology.get("completion_evidence_version"),
+            )
+        )
         rejections: list[dict[str, Any]] = []
         matched_binding: ContinuationExecutionBinding | None = None
         head_diverged = False
@@ -204,6 +212,11 @@ class ContinuationBinder:
             valid_matches: list[tuple[int, int, dict[str, Any]]] = []
             for candidate in candidates:
                 aid = _anchor_field(candidate, "id") or _anchor_field(candidate, "anchor_id") or ""
+                if require_completion_evidence and (_anchor_field(candidate, "metadata") or {}).get(
+                    "completion_evidence_version"
+                ) != GEMINI_INTERACTIONS_COMPLETION_EVIDENCE:
+                    rejections.append({"anchor_id": str(aid), "reason": "completion_evidence_missing"})
+                    continue
 
                 # Gate 1: State, root prefix, scope, anchor class, and TTL safety margin
                 if _anchor_field(candidate, "is_root_prefix") is False:
@@ -327,6 +340,9 @@ class ContinuationBinder:
                         "Committed continuation head fingerprint diverged and reopen is forbidden by policy",
                     )
             allow_stateless_fallback = intent.get("allow_fallback_to_full", True)
+            if require_completion_evidence and history and topology.get("reusable_on_commit") and not allow_stateless_fallback:
+                raise ProviderRequestError("CONTINUATION_PARENT_NO_LONGER_USABLE",
+                                           "No eligible Gemini parent and full replay is disallowed")
             can_init_stateful_root = can_store
             if is_mutable_container:
                 # mutable_session_container mutates server state in place and forbids

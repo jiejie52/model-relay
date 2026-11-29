@@ -263,7 +263,7 @@
     },
     {
       "profile_id": "gemini-interactions-google-official",
-      "revision": "8.0.0-draft",
+      "revision": "10.11.0",
       "protocol": "gemini_interactions",
       "supports_native_history_material_reuse": true,
       "history_material_part_kinds": [
@@ -274,7 +274,9 @@
         "anchor_class": "immutable_tree_anchor",
         "request_anchor_field": "previous_interaction_id",
         "response_anchor_field": "id",
-        "wire_endpoint": "/v1beta/interactions"
+        "wire_endpoint": "/v1beta/interactions",
+        "input_layout": "compact_current_turn",
+        "completion_evidence_version": "gemini-interactions-completion/1"
       },
       "cache": {
         "supported_mechanisms": [

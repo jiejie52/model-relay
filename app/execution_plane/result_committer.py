@@ -54,6 +54,20 @@ class ResultCommitter:
         request_row, session, snapshot = map(thaw_json, (plan.request_record, plan.session_record, plan.snapshot))
         request_id, session_id = str(request_row["id"]), str(request_row["session_id"])
         result = fact.standardized_result
+        effective_protocol = snapshot.get("effective_wire_protocol") or snapshot.get("protocol")
+        if effective_protocol == "gemini_interactions":
+            from app.protocol_adapters.profiles.gemini_interactions import validate_interactions_completion
+
+            try:
+                steps = validate_interactions_completion(result.raw_json, snapshot)
+                transport = result.history_entry.get("transport_history") or {}
+                if transport.get("kind") != "gemini_interactions" or transport.get("interaction_model_steps") != steps:
+                    raise ProviderRequestError("CONTINUATION_NATIVE_STEP_INVALID",
+                                               "Archived history differs from the completed interaction steps")
+            except ProviderRequestError as exc:
+                exc.provider_success_object_id = fact.provisional_raw_object_id
+                exc.provider_output_object_id = fact.provisional_output_object_id
+                raise
         if snapshot.get("protocol") == "responses":
             from app.protocol_adapters.wire_projection.responses_wire import observe_responses_outcome
 
@@ -103,7 +117,6 @@ class ResultCommitter:
             output_object_id=output_object_id,
         )
 
-        effective_protocol = snapshot.get("effective_wire_protocol") or snapshot.get("protocol")
         spec = resolve_structured_output(snapshot, fallback_name="structured_output")
         if (spec is not None and snapshot.get("structured_output_guarantee") in {"native_constrained", "native_json_schema"}
                 and effective_protocol not in {"gemini_interactions", "gemini_native"}
@@ -191,6 +204,7 @@ class ResultCommitter:
         continuation_intent = snapshot.get("continuation_intent_plan") or getattr(plan, "continuation_intent_plan", None)
         topology = (continuation_intent.get("topology") or {}) if isinstance(continuation_intent, dict) else {}
         history_object_id = None
+        new_history = None
         if cumulative_history and session.get("context_policy") == "conversation":
             new_history = list(history)
             entry = {
@@ -200,6 +214,22 @@ class ResultCommitter:
             entry.update(
                 canonical_structure(result.history_entry) if wire.get("normalize") else result.history_entry
             )
+            if snapshot.get("protocol") == "gemini_interactions":
+                from app.protocol_adapters.wire_projection.gemini_interactions_wire import project_interactions_history_turn
+
+                rules = (snapshot.get("protocol_profile") or {}).get("continuation") or {}
+                model = str(snapshot.get("upstream_model") or snapshot.get("model") or "").removeprefix("models/")
+                try:
+                    project_interactions_history_turn(
+                        entry.get("transport_history"),
+                        required_signatures=rules.get("required_signed_steps") or (),
+                        allow_native_thought_replay=model in (rules.get("native_thought_replay_models") or ()),
+                    )
+                except ValueError as exc:
+                    error = ProviderRequestError("CONTINUATION_NATIVE_STEP_INVALID", str(exc))
+                    error.provider_success_object_id = raw_object_id
+                    error.provider_output_object_id = output_object_id
+                    raise error from exc
             if int(upgrade.get("version") or 0) >= 3 and wire.get("normalize"):
                 entry = freeze_history_turn(entry)
             if snapshot.get("placement_contract_version") is not None:
@@ -209,11 +239,6 @@ class ResultCommitter:
                     and topology.get("model_history_visible") is True):
                 entry["continuation_head_fingerprint"] = topology["parent_head_fingerprint"]
             new_history.append(entry)
-            history_object_id = await self.artifacts.store_history(
-                request_row,
-                new_history,
-                int(request_row["expected_history_version"]) + 1,
-            )
 
         continuation_anchor = None
         c_mode = None
@@ -232,7 +257,7 @@ class ResultCommitter:
             and topology.get("reusable_on_commit") is True
             and actual_binding.get("store_upstream_state") is True
             and effective_policy == "conversation"
-            and history_object_id is not None
+            and new_history is not None
         )
         frozen_retention = snapshot.get("upstream_retention")
         if frozen_retention is not None and frozen_retention.get("allow_store") is not True:
@@ -256,16 +281,23 @@ class ResultCommitter:
             if not stored_ok or prev_ref != actual_binding.get("upstream_handle"):
                 raise ExecutionConflictError("Continuation dispatch differs from the archived continuation binding")
             provider_store = result.raw_json.get("store")
-            if "previous_response_id" in result.raw_json and snapshot.get("protocol") == "responses":
-                if result.raw_json["previous_response_id"] != actual_binding.get("upstream_handle"):
-                    raise ProviderRequestError("CONTINUATION_PARENT_EVIDENCE_MISMATCH",
-                                               "Response lineage differs from the sealed parent")
-            prior_handles = {(turn.get("transport_history") or {}).get("upstream_handle")
-                             for turn in history if isinstance((turn.get("transport_history") or {}).get("upstream_handle"), str)}
+            parent_field = "previous_interaction_id" if effective_protocol == "gemini_interactions" else "previous_response_id"
+            if parent_field in result.raw_json and result.raw_json[parent_field] != actual_binding.get("upstream_handle"):
+                raise ProviderRequestError("CONTINUATION_PARENT_EVIDENCE_MISMATCH",
+                                           "Response lineage differs from the sealed parent")
+            handle_field = "interaction_id" if effective_protocol == "gemini_interactions" else "upstream_handle"
+            prior_handles = {
+                transport[handle_field] for turn in history
+                if isinstance((transport := turn.get("transport_history") or {}).get(handle_field), str)
+            }
             eligible_id = (isinstance(result.response_id, str) and bool(result.response_id.strip())
                            and result.response_id.strip() not in {".", ".."}
                            and result.response_id != actual_binding.get("upstream_handle")
                            and result.response_id not in prior_handles and provider_store is not False)
+            if effective_protocol == "gemini_interactions":
+                from app.protocol_adapters.profiles.gemini_interactions import interactions_response_id
+
+                eligible_id = eligible_id and result.response_id == interactions_response_id(result.raw_json)
             if not eligible_id and (continuation_intent.get("requested_mode") == "require_stateful_anchor"
                                     or not continuation_intent.get("allow_fallback_to_full", True)):
                 raise ProviderRequestError("CONTINUATION_ANCHOR_EVIDENCE_MISSING",
@@ -274,6 +306,15 @@ class ResultCommitter:
                 continuation_anchor = self._build_committed_anchor(
                     snapshot, topology, actual_binding, new_history, observation, request_row, result.response_id,
                 )
+                if effective_protocol == "gemini_interactions":
+                    from app.control_plane.continuation_contracts import GEMINI_INTERACTIONS_COMPLETION_EVIDENCE
+
+                    continuation_anchor["completion_evidence_version"] = GEMINI_INTERACTIONS_COMPLETION_EVIDENCE
+
+        if new_history is not None:
+            history_object_id = await self.artifacts.store_history(
+                request_row, new_history, int(request_row["expected_history_version"]) + 1
+            )
 
         continuation_summary = None
         if (actual_binding.get("schema_version") == "relay-continuation-binding/2"
@@ -369,7 +410,7 @@ class ResultCommitter:
     @staticmethod
     def _build_committed_anchor(snapshot, topology, binding, history, observation, request_row, upstream_handle):
         from datetime import datetime, timedelta
-        from app.core.continuation_fingerprint import continuation_material_references, extend_native_prefix
+        from app.core.continuation_fingerprint import continuation_material_references, extend_native_prefix, native_prefix_chain
 
         occurrences = [occ for turn in history for occ in (turn.get("material_occurrences") or [])]
         recorded_at = observation.get("recorded_at")
@@ -381,6 +422,8 @@ class ResultCommitter:
                 expiry = min(expiry, datetime.fromisoformat(material_expiry))
         chain = topology["turn_prefix_chain"]
         head = topology["parent_head_fingerprint"]
+        if snapshot.get("protocol") == "gemini_interactions" and native_prefix_chain(head, history[:-1]) != chain:
+            raise ExecutionConflictError("Committed history differs from the sealed continuation prefix")
         affinity_audit = (
             observation.get("affinity_audit")
             or (observation.get("cache_usage") or {}).get("affinity_audit")
@@ -521,7 +564,27 @@ class ResultCommitter:
                         and (row.get("sealed_continuation_binding") != binding
                              or row.get("prepared_payload_hash") != archive.get("seal_hash"))):
                     raise ExecutionConflictError("Archived continuation execution differs from the database seal")
-            result = StandardizedProviderResult(raw_bytes=raw, **archive["result"])
+            archived_result = archive["result"]
+            if (plan.snapshot.get("effective_wire_protocol") or plan.snapshot.get("protocol")) == "gemini_interactions":
+                from app.protocol_adapters.profiles.gemini_interactions import InteractionsResultError
+                from app.protocol_adapters.wire_projection.http_wire import decode_entity
+
+                encoding = (archive["observation"].get("response_capture") or {}).get("content_encoding")
+                if encoding is None:
+                    encoding = (archived_result.get("observed", {}).get("response_headers") or {}).get("content-encoding")
+                try:
+                    response = json.loads(decode_entity(raw, encoding))
+                except Exception as exc:
+                    error = InteractionsResultError("GEMINI_INTERACTIONS_COMPLETION_UNPROVEN",
+                                                    "Archived Gemini response cannot establish completion",
+                                                    unknown_completion=True)
+                    error.provider_success_object_id = row["provisional_result_object_id"]
+                    error.provider_output_object_id = row.get("provisional_output_object_id")
+                    raise error from exc
+                if response != archived_result.get("raw_json"):
+                    raise ExecutionConflictError("Gemini response archive differs from the original body")
+                archived_result = {**archived_result, "raw_json": response}
+            result = StandardizedProviderResult(raw_bytes=raw, **archived_result)
             fact = ActualExecutionFact(str(row["id"]), "result_stored", standardized_result=result,
                 provisional_raw_object_id=row["provisional_result_object_id"],
                 provisional_output_object_id=row.get("provisional_output_object_id"),
@@ -530,6 +593,26 @@ class ResultCommitter:
             return await self.finalize(plan, fact)
         # Historical requests already contain their validated compact result and
         # history object. Preserve that frozen recovery format unchanged.
+        if (plan.snapshot.get("effective_wire_protocol") or plan.snapshot.get("protocol")) == "gemini_interactions":
+            from app.protocol_adapters.profiles.gemini_interactions import (
+                InteractionsResultError, validate_interactions_completion,
+            )
+            from app.protocol_adapters.wire_projection.http_wire import decode_entity
+
+            raw_id = row.get("provisional_result_object_id")
+            if not raw_id:
+                raise ProviderRequestError("GEMINI_INTERACTIONS_COMPLETION_UNPROVEN",
+                                           "Gemini commit recovery requires its original response")
+            raw = await self.artifacts.load_bytes(raw_id, tenant_id=row["tenant_id"],
+                                                 conversation_hash=row["conversation_hash"])
+            encoding = ((marker.get("observed") or {}).get("response_headers") or {}).get("content-encoding")
+            try:
+                response = json.loads(decode_entity(raw, encoding))
+            except Exception as exc:
+                raise InteractionsResultError("GEMINI_INTERACTIONS_COMPLETION_UNPROVEN",
+                                              "Archived Gemini response cannot establish completion",
+                                              unknown_completion=True) from exc
+            validate_interactions_completion(response, plan.snapshot)
         kwargs = dict(request_id=str(row["id"]), session_id=str(row["session_id"]),
             history_object_id=row.get("provisional_history_object_id"), result_object_id=row["provisional_result_object_id"],
             output_object_id=row.get("provisional_output_object_id"), compact_result=thaw_json(marker),

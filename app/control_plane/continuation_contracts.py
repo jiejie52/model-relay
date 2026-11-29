@@ -4,6 +4,8 @@ from dataclasses import dataclass, field
 from typing import Any, Literal
 
 IMPLEMENTED_CONTINUATION_PROTOCOLS = frozenset({"gemini_interactions", "responses"})
+GEMINI_INTERACTIONS_SINGLE_TURN = "compact_current_turn"
+GEMINI_INTERACTIONS_COMPLETION_EVIDENCE = "gemini-interactions-completion/1"
 VALID_ANCHOR_CLASSES = frozenset({
     "none",
     "immutable_tree_anchor",
@@ -179,6 +181,18 @@ def validate_continuation_cross_contract(
     if prof_layout := ((getattr(profile, "continuation", None) or {}).get("instructions_layout")):
         if prof_layout not in {"per_request", "root_system_message"}:
             raise ValueError("Invalid Responses instructions_layout")
+    if getattr(connection, "protocol", None) == "gemini_interactions":
+        rules = getattr(profile, "continuation", None) or {}
+        if rules.get("input_layout") not in (None, GEMINI_INTERACTIONS_SINGLE_TURN):
+            raise ValueError("Invalid Interactions input layout")
+        if rules.get("completion_evidence_version") not in (None, GEMINI_INTERACTIONS_COMPLETION_EVIDENCE):
+            raise ValueError("Unsupported Interactions completion evidence version")
+        models = rules.get("native_thought_replay_models", ())
+        if not isinstance(models, (tuple, list)) or not all(isinstance(m, str) and m.strip() for m in models):
+            raise ValueError("Native thought replay requires explicit model names")
+        required = rules.get("required_signed_steps", ())
+        if not isinstance(required, (tuple, list)) or not all(isinstance(k, str) and k.strip() for k in required):
+            raise ValueError("Invalid Interactions signed-step contract")
     # Zero Data Retention static gate
     conn_meta = getattr(connection, "metadata", {}) or {}
     cap_meta = getattr(capability, "metadata", {}) or {}

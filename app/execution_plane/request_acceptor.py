@@ -329,6 +329,15 @@ class RequestAcceptor:
         from app.core.material_placement import MaterialPlacementError, placement_summary
         route_for_placement = (session.get("metadata") or {}).get("_relay_route") or {}
         placement_profile = route_for_placement.get("protocol_profile") or {}
+        interactions_rules = placement_profile.get("continuation") or {}
+        effective_wire_protocol = route_for_placement.get("protocol")
+        if request_policy == "explicit" and effective_wire_protocol == "gemini_interactions":
+            native_model = str(route_for_placement.get("upstream_model") or model).removeprefix("models/")
+            needs_replay_certificate = (
+                session_policy == "conversation" and session.get("history_mode", "cumulative") == "cumulative"
+            )
+            if not needs_replay_certificate or native_model in (interactions_rules.get("native_thought_replay_models") or ()):
+                effective_wire_protocol = "gemini_native"
         mode = settings.material_placement_mode
         if placement_enabled(session, placement_profile, mode):
             artifacts = ExecutionArtifacts(repo, services.storage, settings)
@@ -586,8 +595,8 @@ class RequestAcceptor:
             "offering_id": frozen_route.get("offering_id") if frozen_route else None,
             "channel_id": frozen_route.get("channel_id") if frozen_route else None,
             "protocol": frozen_route.get("protocol") if frozen_route else None,
-            **({"effective_wire_protocol": "gemini_native"}
-               if request_policy == "explicit" and (frozen_route or {}).get("protocol") == "gemini_interactions"
+            **({"effective_wire_protocol": effective_wire_protocol}
+               if effective_wire_protocol != frozen_route.get("protocol")
                else {}),
             "control_plane_hash": frozen_route.get("control_plane_hash") if frozen_route else None,
             "route_revision": frozen_route.get("route_revision") if frozen_route else None,
@@ -670,7 +679,9 @@ class RequestAcceptor:
                         if hashlib.sha256(history_bytes).hexdigest() != history_obj.get("sha256"):
                             raise ExecutionRequestError(status_code=409, detail={"code": "HISTORY_INTEGRITY_MISMATCH"})
                         try:
-                            planning_history = freeze_history(json.loads(history_bytes))
+                            planning_history = freeze_history(
+                                json.loads(history_bytes), validate_gemini_steps=model_history_visible,
+                            )
                             if len(planning_history) != int(session.get("history_version") or 0):
                                 raise ValueError("History version does not match frozen turns")
                         except (ValueError, TypeError, AttributeError) as exc:
