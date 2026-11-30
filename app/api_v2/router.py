@@ -521,7 +521,7 @@ async def create_material(
 
     route: RouteBinding | None = None
     if purpose == "inference_input":
-        if not provider or not model:
+        if not model or not str(model).strip():
             log_warning(
                 logger,
                 "material_request_validation_failed",
@@ -531,7 +531,7 @@ async def create_material(
                 failure_class="client",
                 provider=provider,
                 model=model,
-                reason="provider and model are required for inference_input material",
+                reason="model is required for inference_input material",
                 duration_ms=elapsed_ms(api_started_ms),
             )
             log_warning(
@@ -545,11 +545,12 @@ async def create_material(
                 model=model,
                 duration_ms=elapsed_ms(api_started_ms),
             )
-            raise HTTPException(status_code=400, detail="provider and model are required for inference_input material")
+            raise HTTPException(status_code=400, detail="model is required for inference_input material")
         try:
             route = _route_resolver(request).resolve(
                 provider=provider, model=model, purpose="material_ingress"
             )
+            provider = route.provider
             _route_resolver(request).handle_legacy_hint(
                 client_hint=legacy_target_connection_id,
                 resolved=route,

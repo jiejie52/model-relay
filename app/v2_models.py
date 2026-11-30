@@ -39,7 +39,7 @@ class SessionContextPolicy(BaseModel):
 class SessionCreateRequest(BaseModel):
     tenant_id: str = Field(min_length=1, max_length=200)
     conversation_hash: str = Field(min_length=1, max_length=256)
-    provider: str = Field(min_length=1, max_length=80)
+    provider: str | None = Field(default=None, min_length=1, max_length=80)
     model: str = Field(min_length=1, max_length=200)
     # Contract 2.1 compatibility only. Relay RouteResolver is authoritative and
     # never lets this legacy hint select or override an Adapter.
@@ -235,8 +235,11 @@ class MaterialCreateJSON(BaseModel):
         count = int(bool(self.source_url)) + int(bool(self.content_base64))
         if count != 1:
             raise ValueError("exactly one of source_url or content_base64 is required")
-        if self.purpose == "inference_input" and (not self.provider or not self.model):
-            raise ValueError("provider and model are required for inference_input material")
+        if self.purpose == "inference_input":
+            if not (self.model and self.model.strip()):
+                raise ValueError("model is required for inference_input material")
+            if self.provider is not None and not self.provider.strip():
+                raise ValueError("provider cannot be empty when specified")
         return self
 
 

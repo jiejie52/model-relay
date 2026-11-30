@@ -38,8 +38,8 @@ class RouteEntry:
     unavailable_action: str = "try_next"  # try_next | reject_new_session
     execution_authorization: dict[str, Any] = field(default_factory=dict)
 
-    def matches(self, *, provider: str, model: str, deployment_id: str) -> bool:
-        if self.provider.lower() != provider.lower():
+    def matches(self, *, provider: str | None = None, model: str, deployment_id: str) -> bool:
+        if provider is not None and self.provider.lower() != provider.lower():
             return False
         if self.deployment_id not in (None, "*", deployment_id):
             return False
@@ -248,18 +248,53 @@ class RouteCatalog:
     def _is_managed(self, provider: str, model: str, deployment_id: str) -> bool:
         return (provider.lower(), model.lower(), deployment_id) in self.managed_groups
 
-    def candidates(self, *, provider: str, model: str, deployment_id: str) -> list[RouteEntry]:
-        is_managed = self._is_managed(provider, model, deployment_id)
-        return [
-            entry for entry in self.entries
-            if entry.matches(provider=provider, model=model, deployment_id=deployment_id)
-            and (not is_managed or entry.source == "managed_v2")
-        ]
+    def managed_providers_for_model(self, *, model: str, deployment_id: str) -> list[str]:
+        model_l = model.lower()
+        return sorted({
+            p for p, m, d in self.managed_groups
+            if m == model_l and d == deployment_id
+        })
 
-    def match(self, *, provider: str, model: str, deployment_id: str) -> RouteEntry | None:
+    def candidates(self, *, provider: str | None = None, model: str, deployment_id: str) -> list[RouteEntry]:
+        if provider is not None:
+            is_managed = self._is_managed(provider, model, deployment_id)
+            return [
+                entry for entry in self.entries
+                if entry.matches(provider=provider, model=model, deployment_id=deployment_id)
+                and (not is_managed or entry.source == "managed_v2")
+            ]
+
+        managed_providers = set(self.managed_providers_for_model(model=model, deployment_id=deployment_id))
+        matched = [
+            entry for entry in self.entries
+            if entry.matches(provider=None, model=model, deployment_id=deployment_id)
+            and (not self._is_managed(entry.provider, model, deployment_id) or entry.source == "managed_v2")
+            and (not managed_providers or entry.provider.lower() in managed_providers)
+        ]
+        matched_providers = {entry.provider.lower() for entry in matched}
+        if len(matched_providers) > 1:
+            exact_providers = {
+                entry.provider.lower()
+                for entry in matched
+                if "*" not in entry.model_pattern and "?" not in entry.model_pattern
+            }
+            if exact_providers:
+                matched = [
+                    entry for entry in matched
+                    if entry.provider.lower() in exact_providers
+                ]
+        return matched
+
+    def match(self, *, provider: str | None = None, model: str, deployment_id: str) -> RouteEntry | None:
         matches = self.candidates(provider=provider, model=model, deployment_id=deployment_id)
         if not matches:
             return None
+        matched_providers = {entry.provider.lower() for entry in matches}
+        if provider is None and len(matched_providers) > 1:
+            raise ValueError(
+                f"Ambiguous route catalog for model={model}: "
+                + ",".join(sorted(matched_providers))
+            )
         top_priority = matches[0].priority
         top = [entry for entry in matches if entry.priority == top_priority]
         # Preserve the old fail-closed behavior for legacy route catalogs. New

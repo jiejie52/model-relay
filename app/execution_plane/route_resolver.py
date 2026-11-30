@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from fnmatch import fnmatchcase
 import hashlib
 import json
 import logging
@@ -300,15 +301,16 @@ class RouteResolver:
     def resolve(
         self,
         *,
-        provider: str,
+        provider: str | None = None,
         model: str,
         purpose: str,
         requirements: dict[str, Any] | None = None,
         offering_id: str | None = None,
         qualification_failures: dict[str, str] | None = None,
     ) -> RouteBinding:
-        provider_raw = str(provider or "").strip().lower()
-        provider_n = _PROVIDER_ALIASES.get(provider_raw, provider_raw)
+        provider_specified = provider is not None
+        provider_raw = str(provider).strip().lower() if provider_specified else ""
+        provider_n = _PROVIDER_ALIASES.get(provider_raw, provider_raw) if provider_specified else ""
         model_n = str(model or "").strip()
         purpose_n = str(purpose or "").strip() or "request"
         req = dict(requirements or {})
@@ -317,32 +319,60 @@ class RouteResolver:
         rejections: list[tuple[RouteEntry, str, str | None]] = []
 
         try:
-            if not provider_n or not model_n:
+            if (provider_specified and not provider_n) or not model_n:
                 raise RouteResolutionError(
                     "ROUTE_INTENT_INVALID",
-                    "provider and model are required for Relay route resolution",
+                    "model is required and provider, if specified, must be non-empty for Relay route resolution",
                     provider=provider_n,
                     model=model_n,
                     purpose=purpose_n,
                 )
 
             candidates = self.catalog.candidates(
-                provider=provider_n,
+                provider=provider_n if provider_specified else None,
                 model=model_n,
                 deployment_id=self.settings.deployment_id,
             )
             if offering_id is not None:
                 candidates = [entry for entry in candidates if entry.offering_id == offering_id]
+            if not provider_specified and candidates:
+                matched_providers = sorted({entry.provider.lower() for entry in candidates})
+                if len(matched_providers) > 1:
+                    raise RouteResolutionError(
+                        "ROUTE_MODEL_AMBIGUOUS",
+                        "Multiple providers match the selected model; specify provider to disambiguate",
+                        provider="",
+                        model=model_n,
+                        purpose=purpose_n,
+                        internal_reason="matched_providers=" + ",".join(matched_providers),
+                    )
+                provider_n = matched_providers[0]
+                intent = RouteIntent(provider_n, model_n, purpose_n, self.settings.deployment_id, req)
             if not candidates:
-                pending = [s for s in self.config_snapshot.supplies.values()
-                    if s.get('provider') == provider_n and s.get('model_pattern') == model_n
+                if not provider_specified:
+                    managed_providers = self.catalog.managed_providers_for_model(
+                        model=model_n, deployment_id=self.settings.deployment_id
+                    )
+                    if len(managed_providers) == 1:
+                        provider_n = managed_providers[0]
+                        intent = RouteIntent(provider_n, model_n, purpose_n, self.settings.deployment_id, req)
+                pending = [
+                    s for s in self.config_snapshot.supplies.values()
+                    if (not provider_n or str(s.get('provider') or '').lower() == provider_n)
+                    and fnmatchcase(model_n.lower(), str(s.get('model_pattern') or '').lower())
                     and s.get('deployment_id') in (None, '*', self.settings.deployment_id)
-                    and (s.get('metadata') or {}).get('deployment_validation_state') == 'pending']
+                    and (s.get('metadata') or {}).get('deployment_validation_state') == 'pending'
+                ] if self.config_snapshot else []
                 if pending:
-                    raise RouteResolutionError('ROUTE_SUPPLY_NOT_READY',
+                    pending_provider = provider_n or str(pending[0].get('provider') or '').lower()
+                    if pending_provider and not provider_n:
+                        intent = RouteIntent(pending_provider, model_n, purpose_n, self.settings.deployment_id, req)
+                    raise RouteResolutionError(
+                        'ROUTE_SUPPLY_NOT_READY',
                         'The declared supply is pending deployment validation; check configuration diagnostics',
-                        provider=provider_n, model=model_n, purpose=purpose_n)
-                if self.catalog.has_provider(provider_n, deployment_id=self.settings.deployment_id):
+                        provider=pending_provider, model=model_n, purpose=purpose_n,
+                    )
+                if provider_n and self.catalog.has_provider(provider_n, deployment_id=self.settings.deployment_id):
                     raise RouteResolutionError(
                         "ROUTE_MODEL_UNSUPPORTED",
                         "Relay has a route for this provider, but the selected model does not match any supported model pattern",
@@ -350,9 +380,21 @@ class RouteResolver:
                         model=model_n,
                         purpose=purpose_n,
                     )
+                if not provider_n and (
+                    any(entry.deployment_id in (None, "*", self.settings.deployment_id) for entry in self.catalog.entries)
+                    or any(d == self.settings.deployment_id for _, _, d in self.catalog.managed_groups)
+                ):
+                    raise RouteResolutionError(
+                        "ROUTE_MODEL_UNSUPPORTED",
+                        "Relay has no route matching the selected model on this deployment",
+                        provider=provider_n,
+                        model=model_n,
+                        purpose=purpose_n,
+                    )
                 raise RouteResolutionError(
                     "ROUTE_NOT_FOUND",
-                    "Relay has no route definition for the selected provider on this deployment",
+                    "Relay has no route definition for the selected provider on this deployment"
+                    if provider_n else "Relay has no route definitions configured on this deployment",
                     provider=provider_n,
                     model=model_n,
                     purpose=purpose_n,
@@ -683,6 +725,7 @@ class RouteResolver:
                     if exc.code in {
                         "ROUTE_INTENT_INVALID",
                         "ROUTE_MODEL_UNSUPPORTED",
+                        "ROUTE_MODEL_AMBIGUOUS",
                         "ROUTE_CAPABILITY_UNAVAILABLE",
                         "LEGACY_CONNECTION_HINT_MISMATCH",
                     }
