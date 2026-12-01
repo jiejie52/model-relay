@@ -257,6 +257,7 @@ class OpenAICompatibleResponsesProvider:
             http_status=response_status,
             provider_request_id=(response_headers.get("x-request-id") or response_headers.get("request-id")),
             response_headers=response_headers,
+            request_payload=payload,
         )
 
 

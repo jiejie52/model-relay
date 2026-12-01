@@ -14,6 +14,7 @@ class ProviderResult:
     http_status: int | None = None
     provider_request_id: str | None = None
     response_headers: dict[str, Any] | None = None
+    request_payload: dict[str, Any] | None = None
 
 
 class ProviderRequestError(RuntimeError):

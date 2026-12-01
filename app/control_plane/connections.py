@@ -56,8 +56,7 @@ class ConnectionRuntime:
             # Restrict this experimental pool policy to the official Google
             # connection; it does not imply affinity to an upstream backend.
             official_google = (
-                self.spec.connection_id == "google_gemini"
-                and self.spec.channel_id == "google_official"
+                self.spec.channel_id == "google_official"
                 and urlsplit(self.rest_base).hostname == "generativelanguage.googleapis.com"
             )
             if official_google:
@@ -112,5 +111,5 @@ class ConnectionRuntime:
         name = {"bearer_header": "Authorization", "x_goog_api_key_header": "x-goog-api-key", "x_api_key_header": "x-api-key"}[self.auth_type]
         return {name: ("Bearer "+self.secret if name == "Authorization" else self.secret), "Content-Type": "application/json"}
     def allowed_hosts(self):
-        explicit = self.profile.get("metadata", {}).get("allowed_hosts")
+        explicit = self.spec.metadata.get("allowed_hosts") or self.profile.get("metadata", {}).get("allowed_hosts")
         return tuple(explicit or {urlsplit(x).hostname for x in (self.rest_base, self.sdk_base, self.spec.upload_base_url) if x})

@@ -132,9 +132,9 @@ def build_candidate(
     seen_physical_supplies: dict[tuple[str, str, str], str] = {}
     for row in declarations["routes"]:
         model = row["对外模型名"]
-        environment = row["环境"]
+        environment = row.get("部署ID") or row.get("环境") or settings.deployment_id
         channel = row["渠道名称"]
-        deployment = deployment_map.get(environment)
+        deployment = deployment_map.get(environment) or row.get("部署ID")
         if not deployment:
             raise DeclarationError(f"no backend deployment mapping for environment {environment!r}")
         provider, model_row = model_rows[model]

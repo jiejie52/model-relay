@@ -155,7 +155,7 @@ def validate_supply(plane, supply, evidence):
             raise ValueError("Requested background capability has no implemented maintenance worker")
     transport = contract.metadata.get("material_transport", {})
     modes = set(transport.get("supported_material_transports", []))
-    if not modes.issubset({"provider_files_api", "external_signed_url"}):
+    if not modes.issubset({"provider_files_api", "external_signed_url", "inline_data"}):
         raise ValueError("Material transport mode has no implemented binder")
     if "external_signed_url" in modes and int(transport.get("external_url_max_total_bytes", -1)) < 0:
         raise ValueError("External URL transport needs an explicit aggregate threshold")
@@ -179,8 +179,11 @@ def validate_supply(plane, supply, evidence):
     expiry = datetime.fromisoformat(evidence["valid_until"].replace("Z", "+00:00"))
     if expiry.tzinfo is None or expiry <= datetime.now(timezone.utc): raise ValueError("Certification is expired")
     authorization = supply.metadata.get("execution_authorization", {})
-    headers = profile.metadata.get("response_evidence_headers", {})
-    first_party=(authorization.get('evidence_source_mode')=='first_party_native_payload' and profile.metadata.get('evidence_source_mode')=='first_party_native_payload' and connection.protocol in {'gemini_native', 'gemini_interactions'})
+    conn_meta = connection.metadata or {}
+    prof_meta = profile.metadata or {}
+    headers = conn_meta.get("response_evidence_headers") if "response_evidence_headers" in conn_meta else prof_meta.get("response_evidence_headers", {})
+    evidence_mode = conn_meta.get("evidence_source_mode") or prof_meta.get("evidence_source_mode")
+    first_party=(authorization.get('evidence_source_mode')=='first_party_native_payload' and evidence_mode=='first_party_native_payload' and connection.protocol in {'gemini_native', 'gemini_interactions', 'responses'})
     if authorization.get("require_native_constraint_evidence") and not first_party and not headers.get("native_constraint_enforced"):
         raise ValueError("Native evidence policy has no certified evidence mapping")
     if authorization.get("on_unknown_billing") == "reject" and authorization.get("expected_billing_tier") is not None and not first_party and not headers.get("billing_tier"):

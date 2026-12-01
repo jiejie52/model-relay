@@ -22,9 +22,12 @@ class ResponsesV2Adapter:
         self,
         legacy: OpenAICompatibleResponsesProvider,
         materials: MaterialResolver,
+        *,
+        connection: Any = None,
     ) -> None:
         self.legacy = legacy
         self.materials = materials
+        self.connection = connection
 
     async def execute(self, context: SealedDispatchBundle) -> StandardizedProviderResult:
         context.verify_integrity()
@@ -166,13 +169,29 @@ class ResponsesV2Adapter:
         )
         user_item = current_user_item if isinstance(current_user_item, dict) else self.legacy.make_user_item(snapshot["current_query"])
 
+        conn_meta = getattr(getattr(self.connection, "spec", None), "metadata", None) or {}
+        prof_meta = (context.snapshot.get("protocol_profile") or {}).get("metadata") or {}
+        evidence_headers = (
+            conn_meta.get("response_evidence_headers")
+            if "response_evidence_headers" in conn_meta
+            else prof_meta.get("response_evidence_headers")
+        )
         observed = observed_response_facts(
             result.response_headers,
             body_model=(str(result.raw_json.get("model")) if result.raw_json.get("model") else None),
             protocol="responses",
             channel_id=(str(snapshot.get("channel_id")) if snapshot.get("channel_id") else None),
-            evidence_headers=(((context.snapshot.get("protocol_profile") or {}).get("metadata") or {}).get("response_evidence_headers")),
+            evidence_headers=evidence_headers,
         )
+        if self.connection is not None:
+            from app.protocol_adapters.native_evidence import native_response_facts
+            observed = native_response_facts(
+                result.raw_json,
+                result.request_payload or {},
+                context,
+                self.connection,
+                observed,
+            )
 
         new_handle = None
         if isinstance(result.raw_json, dict):

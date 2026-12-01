@@ -764,8 +764,14 @@ class ModelControlPlane:
             auth=offering.metadata.get('execution_authorization',{})
             if auth.get('evidence_source_mode')=='first_party_native_payload':
                 profile=self.protocol_profiles.get(offering.protocol_profile_id)
-                if (not profile or profile.protocol not in ('gemini_native', 'gemini_interactions') or profile.metadata.get('evidence_source_mode')!='first_party_native_payload'
-                        or not profile.metadata.get('allowed_hosts') or profile.metadata.get('affinity_policy',{}).get('enabled')):
+                conn=self.connections[offering.connection_id]
+                conn_meta=conn.metadata or {}
+                prof_meta=profile.metadata if profile else {}
+                evidence_mode=conn_meta.get('evidence_source_mode') or prof_meta.get('evidence_source_mode')
+                allowed_hosts=conn_meta.get('allowed_hosts') or prof_meta.get('allowed_hosts')
+                affinity=conn_meta.get('affinity_policy') if 'affinity_policy' in conn_meta else prof_meta.get('affinity_policy', {})
+                if (not profile or profile.protocol not in ('gemini_native', 'gemini_interactions', 'responses') or evidence_mode!='first_party_native_payload'
+                        or not allowed_hosts or (affinity or {}).get('enabled')):
                     raise ValueError('First-party evidence requires a native direct profile with authorized hosts and no gateway affinity')
             if policy not in {"ignore", "audit", "strict"}:
                 raise ValueError(

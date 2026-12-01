@@ -73,7 +73,7 @@ def register_protocol_adapters(*, settings, control_plane, providers, materials,
             kwargs = dict(base_url=runtime.rest_base, api_key=secret, connection_id=cid, channel_id=spec.channel_id)
             sdk = None
             if spec.protocol == "responses":
-                adapter = ResponsesV2Adapter(OpenAICompatibleResponsesProvider(runtime.settings, **kwargs), materials)
+                adapter = ResponsesV2Adapter(OpenAICompatibleResponsesProvider(runtime.settings, **kwargs), materials, connection=runtime)
             elif spec.protocol == "chat_completions": adapter = ChatCompletionsV2Adapter(runtime.settings, materials, **kwargs)
             elif spec.protocol == "claude_messages": adapter = ClaudeMessagesV2Adapter(runtime.settings, materials, **kwargs)
             elif spec.protocol == "gemini_native":
