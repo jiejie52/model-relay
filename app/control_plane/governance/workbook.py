@@ -19,6 +19,7 @@ from app.control_plane.governance.thinking_mappings import (
 )
 from app.control_plane.governance.v2_import import DeclarationError, parse_v2_declarations
 from app.core.idempotency import stable_hash
+from app.protocol_adapters.profiles.claude_messages import default_claude_max_output_tokens
 from app.protocol_adapters.wire_projection.history_capabilities import history_material_capability
 
 COMPILER_VERSION = "relay-excel/10.12.0"
@@ -600,7 +601,22 @@ def compile_workbook(content, settings):
                 }
             )
 
-        contracts[cap_id] = replace(contract, contract_id=cap_id, cache=cache_contract, continuation=continuation_contract)
+        provider_defaults = dict(contract.provider_defaults)
+        if (
+            connection.protocol == "claude_messages"
+            and "max_output_tokens" not in provider_defaults
+        ):
+            provider_defaults["max_output_tokens"] = default_claude_max_output_tokens(
+                contract.supported_options
+            )
+
+        contracts[cap_id] = replace(
+            contract,
+            contract_id=cap_id,
+            cache=cache_contract,
+            continuation=continuation_contract,
+            provider_defaults=provider_defaults,
+        )
 
         profile_identity = [profile.profile_id, connection.connection_id]
         if connection.protocol == "responses" and cont_mode != "off":

@@ -17,6 +17,48 @@ from app.materials.resolver import MaterialResolver
 from app.canonical_schema import StructuredOutputError, resolve_structured_output
 
 
+DEFAULT_CLAUDE_MAX_OUTPUT_TOKENS = 49152
+
+
+def default_claude_max_output_tokens(supported_options: dict[str, Any] | None = None) -> int:
+    """Return the default max_tokens for Claude Messages, clamped to contract limits."""
+    max_rule = supported_options.get("max_output_tokens") if isinstance(supported_options, dict) else None
+    contract_max = max_rule.get("max") if isinstance(max_rule, dict) else None
+    if isinstance(contract_max, int) and not isinstance(contract_max, bool) and contract_max >= 1:
+        return min(DEFAULT_CLAUDE_MAX_OUTPUT_TOKENS, contract_max)
+    return DEFAULT_CLAUDE_MAX_OUTPUT_TOKENS
+
+
+def _resolve_max_tokens(options: Any, capability_contract: Any) -> int:
+    if not isinstance(options, dict):
+        raise ProviderRequestError(
+            "OPTION_CONTRACT_INVALID",
+            "Claude Messages requires effective_options to be an object",
+        )
+    raw_max_tokens = options.get("max_output_tokens")
+    if raw_max_tokens is None:
+        supported_options = capability_contract.get("supported_options") if isinstance(capability_contract, dict) else None
+        return default_claude_max_output_tokens(supported_options)
+    if isinstance(raw_max_tokens, bool):
+        raise ProviderRequestError(
+            "OPTION_CONTRACT_INVALID",
+            "Claude Messages requires max_output_tokens to be a positive integer",
+        )
+    try:
+        max_tokens = int(raw_max_tokens)
+    except (TypeError, ValueError) as exc:
+        raise ProviderRequestError(
+            "OPTION_CONTRACT_INVALID",
+            "Claude Messages requires max_output_tokens to be a positive integer",
+        ) from exc
+    if max_tokens < 1:
+        raise ProviderRequestError(
+            "OPTION_CONTRACT_INVALID",
+            "Claude Messages requires max_output_tokens to be a positive integer",
+        )
+    return max_tokens
+
+
 class ClaudeMessagesV2Adapter:
     """Reusable Anthropic Messages protocol adapter over a configured channel."""
 
@@ -59,15 +101,13 @@ class ClaudeMessagesV2Adapter:
         user_message = {"role": "user", "content": content}
         messages.append(user_message)
 
-        options = context.snapshot.get("effective_options") or {}
-        if not isinstance(options, dict) or "max_output_tokens" not in options:
-            raise ProviderRequestError(
-                "OPTION_CONTRACT_INVALID",
-                "Claude Messages requires the frozen capability contract to provide max_output_tokens",
-            )
+        max_tokens = _resolve_max_tokens(
+            context.snapshot.get("effective_options") or {},
+            context.snapshot.get("capability_contract"),
+        )
         payload: dict[str, Any] = {
             "model": str(context.snapshot.get("upstream_model") or context.snapshot["model"]),
-            "max_tokens": int(options["max_output_tokens"]),
+            "max_tokens": max_tokens,
             "messages": messages,
         }
         instructions = context.snapshot.get("instructions")
