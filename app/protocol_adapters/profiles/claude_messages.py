@@ -245,8 +245,29 @@ class ClaudeMessagesV2Adapter:
         if ((binding.get("metadata") or {}).get("tracks") or {}).get("implicit_effective"):
             payload["cache_control"] = {"type": "ephemeral"}
 
+    @staticmethod
+    def _allowed_modalities(snapshot: dict[str, Any]) -> frozenset[str] | None:
+        contract = snapshot.get("capability_contract")
+        if not isinstance(contract, dict):
+            return None
+        modalities = contract.get("input_modalities")
+        if not isinstance(modalities, (list, tuple, set)):
+            return None
+        return frozenset(str(item).strip().lower() for item in modalities if str(item).strip())
+
+    @staticmethod
+    def _binary_material_spec(mime: str) -> tuple[str, str, str] | None:
+        if mime.startswith("image/"):
+            return "image", "image", mime
+        if mime == "application/pdf":
+            return "document", "document", "application/pdf"
+        if mime.startswith("video/"):
+            return "video", "video", mime
+        return None
+
     async def _user_content(self, context: SealedDispatchBundle) -> list[dict[str, Any]]:
         parts: list[dict[str, Any]] = []
+        allowed_modalities = self._allowed_modalities(context.snapshot)
         for material_id in context.material_ids:
             binding = next((b for b in context.material_bindings if str(b.get("material_id")) == material_id), {})
             if context.snapshot.get("schema_version") == "relay-request/2.4":
@@ -260,44 +281,44 @@ class ClaudeMessagesV2Adapter:
                     with_bytes=True,
                 )
             data = resolved.data or b""
-            mime = str(resolved.material.get("content_type") or "application/octet-stream").lower()
+            mime = str(resolved.material.get("content_type") or "application/octet-stream").split(";", 1)[0].strip().lower()
             filename = str(resolved.material.get("filename") or material_id)
-            binding = next((b for b in context.material_bindings if str(b.get("material_id")) == material_id), {})
             projected = await self.materials.read_bound_text(binding, tenant_id=context.tenant_id,
                                                              conversation_hash=context.conversation_hash) if binding.get("projection_object_id") else None
             if projected is not None:
                 data, mime = projected, "text/plain"
-            if mime.startswith("text/") or mime in {"application/json", "application/xml"}:
+            if mime.startswith("text/") or mime in {"application/json", "application/xml", "application/yaml", "application/x-yaml"}:
+                if allowed_modalities is not None and "text" not in allowed_modalities:
+                    raise ProviderRequestError(
+                        "MATERIAL_MODALITY_UNSUPPORTED",
+                        f"Claude Messages capability contract does not allow text material ({filename})",
+                    )
                 text = data.decode("utf-8", errors="strict")
                 begin, end = source_markers(material_id, filename, upgraded=normalization_active())
                 parts.append({"type": "text", "text": f"{begin}\n{text}\n{end}"})
-            elif mime.startswith("image/"):
-                parts.append(
-                    {
-                        "type": "image",
-                        "source": {
-                            "type": "base64",
-                            "media_type": mime,
-                            "data": base64.b64encode(data).decode("ascii"),
-                        },
-                    }
-                )
-            elif mime == "application/pdf":
-                parts.append(
-                    {
-                        "type": "document",
-                        "source": {
-                            "type": "base64",
-                            "media_type": "application/pdf",
-                            "data": base64.b64encode(data).decode("ascii"),
-                        },
-                    }
-                )
-            else:
+                continue
+            binary_spec = self._binary_material_spec(mime)
+            if binary_spec is None:
                 raise ProviderRequestError(
                     "MATERIAL_REPRESENTATION_UNSUPPORTED",
                     f"Claude Messages has no verified Relay projection for {mime!r} ({filename})",
                 )
+            modality, block_type, media_type = binary_spec
+            if allowed_modalities is not None and modality not in allowed_modalities:
+                raise ProviderRequestError(
+                    "MATERIAL_MODALITY_UNSUPPORTED",
+                    f"Claude Messages capability contract does not allow {modality} material ({filename})",
+                )
+            parts.append(
+                {
+                    "type": block_type,
+                    "source": {
+                        "type": "base64",
+                        "media_type": media_type,
+                        "data": base64.b64encode(data).decode("ascii"),
+                    },
+                }
+            )
         value = context.snapshot.get("input")
         query = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, separators=(",", ":"))
         parts.append({"type": "text", "text": query})

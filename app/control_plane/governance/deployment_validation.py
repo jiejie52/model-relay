@@ -9,8 +9,8 @@ from __future__ import annotations
 
 from app.control_plane.upstream_retention import resolve_upstream_retention
 
-VALIDATOR_VERSION = "static-contract/10.13.0"
-GEMINI_INTERACTIONS_VALIDATOR_VERSION = "static-contract/gemini-interactions/10.13.0"
+VALIDATOR_VERSION = "static-contract/10.13.1"
+GEMINI_INTERACTIONS_VALIDATOR_VERSION = "static-contract/gemini-interactions/10.13.1"
 
 
 def validation_version(protocol: str) -> str:

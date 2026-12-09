@@ -22,7 +22,7 @@ from app.core.idempotency import stable_hash
 from app.protocol_adapters.profiles.claude_messages import default_claude_max_output_tokens
 from app.protocol_adapters.wire_projection.history_capabilities import history_material_capability
 
-COMPILER_VERSION = "relay-excel/10.13.0"
+COMPILER_VERSION = "relay-excel/10.13.1"
 PROTOCOL_OPTIONAL = ("续接指令布局", "托管工具", "要求原生约束证据")
 
 _AUTH_PROTOCOLS = {
