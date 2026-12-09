@@ -728,6 +728,9 @@ class RouteResolver:
                         "ROUTE_MODEL_AMBIGUOUS",
                         "ROUTE_CAPABILITY_UNAVAILABLE",
                         "LEGACY_CONNECTION_HINT_MISMATCH",
+                        "MATERIAL_MODALITY_UNSUPPORTED",
+                        "MATERIAL_NOT_USABLE",
+                        "MATERIAL_UNREACHABLE_FOR_SCOPE",
                     }
                     else "relay_configuration"
                 ),
@@ -785,6 +788,24 @@ class RouteResolver:
             return RouteResolutionError(
                 "ROUTE_CAPABILITY_UNAVAILABLE",
                 "No configured channel offering can satisfy the Session capability/channel requirements",
+                provider=provider,
+                model=model,
+                purpose=purpose,
+                internal_connection_id=first.connection_id,
+                internal_reason=detail or reason,
+            )
+        client_admission_messages = {
+            "MATERIAL_MODALITY_UNSUPPORTED": "Submitted material modality is not supported by eligible supplies",
+            "MATERIAL_NOT_USABLE": "Submitted material is not usable for session creation",
+            "MATERIAL_UNREACHABLE_FOR_SCOPE": "Material is not reachable for eligible supplies and has no fallback bytes",
+        }
+        if (
+            all(item[1] == "admission_ineligible" for item in rejections)
+            and detail in client_admission_messages
+        ):
+            return RouteResolutionError(
+                detail,
+                client_admission_messages[detail],
                 provider=provider,
                 model=model,
                 purpose=purpose,

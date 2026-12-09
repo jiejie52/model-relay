@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import json
 from typing import Any
 
@@ -70,12 +71,11 @@ class ChatCompletionsV2Adapter:
                 if isinstance(assistant_message, dict):
                     messages.append(assistant_message)
 
-        material_text = await self._material_text(context)
         input_value = context.snapshot.get("input")
         query = input_value if isinstance(input_value, str) else json.dumps(
             input_value, ensure_ascii=False, separators=(",", ":")
         )
-        content = f"{material_text}\n\n{query}" if material_text else query
+        content = await self._user_content(context, query)
         user_message = {"role": "user", "content": content}
         messages.append(user_message)
 
@@ -182,13 +182,26 @@ class ChatCompletionsV2Adapter:
             ),
         )
 
-    async def _material_text(self, context: SealedDispatchBundle) -> str:
-        blocks: list[str] = []
+    async def _user_content(self, context: SealedDispatchBundle, query: str) -> str | list[dict[str, Any]]:
+        if not context.material_ids:
+            return query
+        contract = context.snapshot.get("capability_contract")
+        allowed_modalities = (
+            {str(x).strip().lower() for x in (contract.get("input_modalities") or []) if str(x).strip()}
+            if isinstance(contract, dict)
+            else set()
+        )
+        items: list[tuple[str, Any]] = []
+        has_image = False
         for material_id in context.material_ids:
             binding = next((b for b in context.material_bindings if str(b.get("material_id")) == material_id), {})
             if context.snapshot.get("schema_version") == "relay-request/2.4":
-                resolved = await self.materials.resolve_frozen(binding, tenant_id=context.tenant_id,
-                    conversation_hash=context.conversation_hash, with_bytes=not bool(binding.get("projection_object_id")))
+                resolved = await self.materials.resolve_frozen(
+                    binding,
+                    tenant_id=context.tenant_id,
+                    conversation_hash=context.conversation_hash,
+                    with_bytes=not bool(binding.get("projection_object_id")),
+                )
             else:
                 resolved = await self.materials.resolve(
                     material_id,
@@ -196,26 +209,64 @@ class ChatCompletionsV2Adapter:
                     conversation_hash=context.conversation_hash,
                     with_bytes=True,
                 )
-            mime = str(resolved.material.get("content_type") or "application/octet-stream").lower()
+            raw_mime = str(resolved.material.get("content_type") or "application/octet-stream")
+            mime = raw_mime.split(";", 1)[0].strip().lower()
             filename = str(resolved.material.get("filename") or material_id)
-            binding = next((b for b in context.material_bindings if str(b.get("material_id")) == material_id), {})
-            projected = await self.materials.read_bound_text(binding, tenant_id=context.tenant_id,
-                                                             conversation_hash=context.conversation_hash) if binding.get("projection_object_id") else None
+            projected = (
+                await self.materials.read_bound_text(
+                    binding, tenant_id=context.tenant_id, conversation_hash=context.conversation_hash
+                )
+                if binding.get("projection_object_id")
+                else None
+            )
             if projected is not None:
                 mime = "text/plain"
-            if not (
-                mime.startswith("text/")
-                or mime in {"application/json", "application/xml", "application/yaml", "application/x-yaml"}
-            ):
+            if mime.startswith("text/") or mime in {
+                "application/json",
+                "application/xml",
+                "application/yaml",
+                "application/x-yaml",
+            }:
+                data = projected if projected is not None else resolved.data or b""
+                text = data.decode("utf-8", errors="strict")
+                begin, end = source_markers(material_id, filename, upgraded=normalization_active())
+                items.append(("text", f"{begin}\n{text}\n{end}"))
+            elif mime.startswith("image/"):
+                if not allowed_modalities:
+                    raise ProviderRequestError(
+                        "MATERIAL_REPRESENTATION_UNSUPPORTED",
+                        f"Chat Completions connection only has a verified text-material contract; unsupported {mime!r} for {filename}",
+                    )
+                if "image" not in allowed_modalities:
+                    raise ProviderRequestError(
+                        "MATERIAL_MODALITY_UNSUPPORTED",
+                        f"Capability contract does not support image material {filename} ({mime})",
+                    )
+                data = resolved.data or b""
+                if not data:
+                    raise ProviderRequestError(
+                        "MATERIAL_BINDING_INVALID",
+                        f"Image material {filename} ({material_id}) has empty payload",
+                    )
+                encoded = base64.b64encode(data).decode("ascii")
+                has_image = True
+                items.append(("image_url", {"url": f"data:{mime};base64,{encoded}"}))
+            else:
                 raise ProviderRequestError(
                     "MATERIAL_REPRESENTATION_UNSUPPORTED",
-                    f"Chat Completions connection only has a verified text-material contract; unsupported {mime!r} for {filename}",
+                    f"Chat Completions connection has no verified material representation for {mime!r} for {filename}",
                 )
-            data = projected if projected is not None else resolved.data or b""
-            text = data.decode("utf-8", errors="strict")
-            begin, end = source_markers(material_id, filename, upgraded=normalization_active())
-            blocks.append(f"{begin}\n{text}\n{end}")
-        return "\n\n".join(blocks)
+        if not has_image:
+            material_text = "\n\n".join(value for _, value in items)
+            return f"{material_text}\n\n{query}" if material_text else query
+        parts: list[dict[str, Any]] = []
+        for kind, value in items:
+            if kind == "image_url":
+                parts.append({"type": "image_url", "image_url": value})
+            else:
+                parts.append({"type": "text", "text": value})
+        parts.append({"type": "text", "text": query})
+        return parts
 
     @staticmethod
     def _apply_options(payload: dict[str, Any], snapshot: dict[str, Any]) -> None:
