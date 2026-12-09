@@ -58,10 +58,12 @@ class SessionManager:
             return existing
 
         try:
-            from app.execution_plane.admission import qualify_candidates
-            failures=await qualify_candidates(services,body)
+            from app.execution_plane.admission import qualify_candidates_with_details
+            failures, failure_details = await qualify_candidates_with_details(services, body)
             failures.update(_excluded or {})
-            route, route_group, route_pin_state = services.route_resolver.resolve_on_session_create(body,qualification_failures=failures)
+            route, route_group, route_pin_state = services.route_resolver.resolve_on_session_create(
+                body, qualification_failures=failures, qualification_details=failure_details,
+            )
             if ((route.capability_contract or {}).get("thinking") or {}).get("version") != "relay-thinking/2":
                 raise ExecutionRequestError(409, {"code": "THINKING_CONTRACT_UPGRADE_REQUIRED"})
             services.route_resolver.handle_legacy_hint(

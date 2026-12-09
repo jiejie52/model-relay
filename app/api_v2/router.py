@@ -20,6 +20,7 @@ from app.persistence.object_storage import ObjectLocation
 from app.execution_plane.route_resolver import RouteBinding, RouteResolutionError
 from app.security import require_owner_headers, require_relay_auth
 from app.storage_paths import request_object_path_v2
+from app.supabase import SupabaseError, supabase_failure_fields
 from app.utils import json_bytes, utcnow
 from app.v2_models import ContinuationSummary, MaterialCreateJSON, MaterialResponse, RequestEnvelope, SessionCreateRequest, SessionRequestCreate, SessionResponse
 
@@ -520,6 +521,7 @@ async def create_material(
         raise HTTPException(status_code=400, detail="purpose must be inference_input or archive")
 
     route: RouteBinding | None = None
+    eligible_contracts: list[dict[str, Any]] = []
     if purpose == "inference_input":
         if not model or not str(model).strip():
             log_warning(
@@ -547,6 +549,7 @@ async def create_material(
             )
             raise HTTPException(status_code=400, detail="model is required for inference_input material")
         try:
+            requested_provider = provider
             route = _route_resolver(request).resolve(
                 provider=provider, model=model, purpose="material_ingress"
             )
@@ -556,6 +559,10 @@ async def create_material(
                 resolved=route,
                 caller_version=caller_version,
                 scope="material",
+            )
+            eligible_contracts = _route_resolver(request).eligible_capability_contracts(
+                provider=requested_provider,
+                model=route.model,
             )
         except RouteResolutionError as exc:
             log_error(
@@ -604,6 +611,7 @@ async def create_material(
             material_batch_id=material_batch_id,
             ingress_id=ingress_id,
             purpose=purpose,
+            eligible_contracts=eligible_contracts,
         )
     except MaterialIngressError as exc:
         detail = exc.detail if isinstance(exc.detail, dict) else {"message": str(exc)}
@@ -616,10 +624,12 @@ async def create_material(
             failure_class = "source_rejected" if isinstance(detail.get("upstream_http_status"), int) and 400 <= int(detail["upstream_http_status"]) < 500 else "source"
         elif exc.status_code < 500:
             failure_class = "client"
-        log_error(
+        supabase_fields = supabase_failure_fields(exc, max_body_bytes=1024)
+        log_fn = log_warning if failure_class == "client" else log_error
+        log_fn(
             logger,
             "material_upload_failed",
-            exc_info=True,
+            exc_info=False if (failure_class == "client" or bool(supabase_fields)) else True,
             ingress_id=exc.ingress_id or ingress_id,
             material_id=exc.material_id,
             provider=provider,
@@ -634,13 +644,15 @@ async def create_material(
             error_code=detail.get("code"),
             exception_type=type(exc).__name__,
             duration_ms=elapsed_ms(api_started_ms),
+            **supabase_fields,
         )
         raise HTTPException(status_code=exc.status_code, detail=detail) from exc
-    except Exception as exc:
+    except SupabaseError as exc:
+        diag = exc.diagnostic_fields(max_body_bytes=1024)
         log_error(
             logger,
             "material_upload_failed",
-            exc_info=True,
+            exc_info=False,
             ingress_id=ingress_id,
             provider=provider,
             model=model,
@@ -649,9 +661,31 @@ async def create_material(
             connection_id=route.connection_id if route else None,
             phase="material_ingress",
             http_status=502,
-            failure_class="relay",
+            failure_class="dependency",
+            dependency="supabase",
             exception_type=type(exc).__name__,
             duration_ms=elapsed_ms(api_started_ms),
+            **diag,
+        )
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    except Exception as exc:
+        supabase_fields = supabase_failure_fields(exc, max_body_bytes=1024)
+        log_error(
+            logger,
+            "material_upload_failed",
+            exc_info=not bool(supabase_fields),
+            ingress_id=ingress_id,
+            provider=provider,
+            model=model,
+            purpose=purpose,
+            route_revision=route.route_revision if route else None,
+            connection_id=route.connection_id if route else None,
+            phase="material_ingress",
+            http_status=502,
+            failure_class="dependency" if supabase_fields else "relay",
+            exception_type=type(exc).__name__,
+            duration_ms=elapsed_ms(api_started_ms),
+            **supabase_fields,
         )
         raise HTTPException(status_code=502, detail=str(exc)) from exc
 

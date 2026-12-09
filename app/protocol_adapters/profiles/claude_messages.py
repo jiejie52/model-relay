@@ -289,26 +289,57 @@ class ClaudeMessagesV2Adapter:
                 data, mime = projected, "text/plain"
             if mime.startswith("text/") or mime in {"application/json", "application/xml", "application/yaml", "application/x-yaml"}:
                 if allowed_modalities is not None and "text" not in allowed_modalities:
-                    raise ProviderRequestError(
-                        "MATERIAL_MODALITY_UNSUPPORTED",
-                        f"Claude Messages capability contract does not allow text material ({filename})",
+                    from app.execution_plane.acceptance_support import build_material_modality_error_detail
+
+                    model_name = str(context.snapshot.get("model") or "当前模型")
+                    detail = build_material_modality_error_detail(
+                        model=model_name,
+                        content_type=mime,
+                        modality="text",
+                        allowed_modalities=allowed_modalities,
+                        filename=filename,
+                        material_id=material_id,
                     )
+                    raise ProviderRequestError("MATERIAL_MODALITY_UNSUPPORTED", str(detail["message"]))
                 text = data.decode("utf-8", errors="strict")
                 begin, end = source_markers(material_id, filename, upgraded=normalization_active())
                 parts.append({"type": "text", "text": f"{begin}\n{text}\n{end}"})
                 continue
             binary_spec = self._binary_material_spec(mime)
             if binary_spec is None:
-                raise ProviderRequestError(
-                    "MATERIAL_REPRESENTATION_UNSUPPORTED",
-                    f"Claude Messages has no verified Relay projection for {mime!r} ({filename})",
+                from app.execution_plane.acceptance_support import (
+                    _material_modality,
+                    build_material_modality_error_detail,
                 )
+
+                model_name = str(context.snapshot.get("model") or "当前模型")
+                if allowed_modalities is not None:
+                    detail = build_material_modality_error_detail(
+                        model=model_name,
+                        content_type=mime,
+                        modality=_material_modality(mime),
+                        allowed_modalities=allowed_modalities,
+                        filename=filename,
+                        material_id=material_id,
+                    )
+                    msg = str(detail["message"])
+                else:
+                    msg = f"模型「{model_name}」暂不支持直接传入此文件格式（文件：{filename}，类型：{mime}）。"
+                raise ProviderRequestError("MATERIAL_REPRESENTATION_UNSUPPORTED", msg)
             modality, block_type, media_type = binary_spec
             if allowed_modalities is not None and modality not in allowed_modalities:
-                raise ProviderRequestError(
-                    "MATERIAL_MODALITY_UNSUPPORTED",
-                    f"Claude Messages capability contract does not allow {modality} material ({filename})",
+                from app.execution_plane.acceptance_support import build_material_modality_error_detail
+
+                model_name = str(context.snapshot.get("model") or "当前模型")
+                detail = build_material_modality_error_detail(
+                    model=model_name,
+                    content_type=mime,
+                    modality=modality,
+                    allowed_modalities=allowed_modalities,
+                    filename=filename,
+                    material_id=material_id,
                 )
+                raise ProviderRequestError("MATERIAL_MODALITY_UNSUPPORTED", str(detail["message"]))
             parts.append(
                 {
                     "type": block_type,

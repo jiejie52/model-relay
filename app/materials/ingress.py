@@ -14,6 +14,7 @@ from app.protocol_adapters.base import ProviderHTTPError, ProviderRequestError
 from app.storage_paths import relay_object_path
 from app.utils import utcnow
 from app.observability import elapsed_ms, error as log_error, info as log_info, warning as log_warning, now_ms, exception_failure_class
+from app.supabase import supabase_failure_fields
 from app.v2_repository import RelayV2Repository
 from app.materials.fallback_storage import FallbackObjectStorage
 from app.materials.provider_files.base import MaterialFile
@@ -65,6 +66,54 @@ class MaterialIngress:
         self.file_adapters = file_adapters
         self.settings = settings
 
+    @staticmethod
+    def _validate_inference_modality(
+        *,
+        eligible_contracts: list[dict[str, Any]] | tuple[dict[str, Any], ...] | None,
+        purpose: str,
+        provider: str | None,
+        model: str | None,
+        filename: str,
+        content_type: Any,
+        ingress_id: str,
+        material_id: str | None = None,
+        phase: str,
+    ) -> None:
+        if purpose != "inference_input" or not eligible_contracts or not model:
+            return
+        from app.execution_plane.acceptance_support import check_material_modality_for_contracts
+
+        detail = check_material_modality_for_contracts(
+            contracts=eligible_contracts,
+            model=model,
+            content_type=content_type,
+            filename=filename,
+            material_id=material_id,
+        )
+        if detail is None:
+            return
+        payload = {"source": "relay", **detail}
+        log_warning(
+            logger,
+            "material_ingress_modality_rejected",
+            ingress_id=ingress_id,
+            provider=provider,
+            model=model,
+            purpose=purpose,
+            phase=phase,
+            filename=filename,
+            content_type=detail.get("content_type"),
+            modality=detail.get("modality"),
+            allowed_modalities=detail.get("allowed_modalities"),
+            failure_class="client",
+        )
+        raise MaterialIngressError(
+            payload,
+            status_code=409,
+            ingress_id=ingress_id,
+            material_id=material_id,
+        )
+
     async def create(
         self,
         *,
@@ -89,6 +138,7 @@ class MaterialIngress:
         material_batch_id: str | None = None,
         ingress_id: str | None = None,
         purpose: str = "inference_input",
+        eligible_contracts: list[dict[str, Any]] | tuple[dict[str, Any], ...] | None = None,
     ) -> dict[str, Any]:
         ingress_id = ingress_id or f"ing_{uuid4().hex}"
         ingress_started_ms = now_ms()
@@ -185,6 +235,18 @@ class MaterialIngress:
             ) from exc
 
         detected_content_type = content_type
+        explicit_mime = (content_type or "").split(";", 1)[0].strip().lower()
+        if explicit_mime and explicit_mime != "application/octet-stream":
+            self._validate_inference_modality(
+                eligible_contracts=eligible_contracts,
+                purpose=purpose,
+                provider=provider,
+                model=model,
+                filename=filename,
+                content_type=explicit_mime,
+                ingress_id=ingress_id,
+                phase="pre_fetch",
+            )
         if source_url is not None and data is None:
             fetch_started_ms = now_ms()
             safe_source = self._sanitized_source_url(source_url)
@@ -280,6 +342,16 @@ class MaterialIngress:
             ) from exc
 
         detected_content_type = (detected_content_type or "application/octet-stream").split(";", 1)[0].strip()
+        self._validate_inference_modality(
+            eligible_contracts=eligible_contracts,
+            purpose=purpose,
+            provider=provider,
+            model=model,
+            filename=filename,
+            content_type=detected_content_type,
+            ingress_id=ingress_id,
+            phase="pre_storage",
+        )
 
         gemini_transport = None
         if provider == "gemini" and purpose == "inference_input":
@@ -398,6 +470,7 @@ class MaterialIngress:
                 }
             )
         except Exception as exc:
+            supabase_fields = supabase_failure_fields(exc)
             log_error(
                 logger,
                 "material_registry_create_failed",
@@ -409,9 +482,10 @@ class MaterialIngress:
                 purpose=purpose,
                 route_revision=route_revision,
                 connection_id=resolved_connection_id,
-                failure_class="dependency" if "supabase" in type(exc).__name__.lower() else "relay",
+                failure_class="dependency" if ("supabase" in type(exc).__name__.lower() or bool(supabase_fields)) else "relay",
                 exception_type=type(exc).__name__,
                 duration_ms=elapsed_ms(ingress_started_ms),
+                **supabase_fields,
             )
             raise
 
@@ -944,6 +1018,7 @@ class MaterialIngress:
                 failure_class="dependency",
                 dependency="fallback_storage",
                 exception_type=type(exc).__name__,
+                **supabase_failure_fields(exc),
             )
             raise
         log_info(

@@ -12,27 +12,14 @@ from app.core.error_classification import error_source
 from app.core.idempotency import V3_FENCED_REQUEST_VERSIONS
 from app.observability import error as log_error, exception_failure_class
 from app.runtime.execution_guard import ExecutionGuard, ExecutionLeaseLost, execution_guard
-from app.supabase import SupabaseError
-from app.utils import compact_error_excerpt
+from app.supabase import SupabaseError, supabase_failure_fields
 
 logger = logging.getLogger("model-relay-runtime")
 
 
 def _supabase_error_fields(exc: BaseException) -> dict[str, object]:
-    """Extract structured Supabase/PostgREST error details without truncating JSON payloads."""
-    target = exc if isinstance(exc, SupabaseError) else exc.__cause__
-    if not isinstance(target, SupabaseError):
-        return {}
-    raw_body = (target.body or "").strip()
-    if not raw_body:
-        return {}
-    try:
-        parsed = json.loads(raw_body)
-    except ValueError:
-        return {"supabase_error_body": compact_error_excerpt(raw_body, 2048)}
-    if isinstance(parsed, (dict, list)):
-        return {"supabase_error": parsed}
-    return {"supabase_error_body": compact_error_excerpt(raw_body, 2048)}
+    """Extract structured Supabase/PostgREST diagnostics on failure (bounded body + request/retry metadata)."""
+    return supabase_failure_fields(exc, max_body_bytes=2048)
 
 
 def is_transient_commit_failure(exc: BaseException) -> bool:

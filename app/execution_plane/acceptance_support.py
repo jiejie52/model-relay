@@ -18,6 +18,115 @@ from app.execution_plane.services import ExecutionRequestError
 
 logger = logging.getLogger("model-relay-execution-plane")
 
+_MODALITY_LABELS: dict[str, str] = {
+    "text": "文本",
+    "image": "图片",
+    "document": "文档/文件",
+    "audio": "音频",
+    "video": "视频",
+    "binary": "二进制文件",
+}
+_MODALITY_DISPLAY_ORDER = ("text", "image", "document", "audio", "video")
+_MIME_LABELS: dict[str, str] = {
+    "application/pdf": "PDF 文档",
+    DOCX: "Word 文档（DOCX）",
+}
+
+
+def format_modality_labels(modalities: set[str] | list[str] | tuple[str, ...]) -> list[str]:
+    norm = {str(x).strip().lower() for x in modalities if str(x).strip()}
+    ordered = [m for m in _MODALITY_DISPLAY_ORDER if m in norm] + sorted(norm - set(_MODALITY_DISPLAY_ORDER))
+    return [_MODALITY_LABELS.get(m, m) for m in ordered]
+
+
+def build_material_modality_error_detail(
+    *,
+    model: str,
+    content_type: Any,
+    modality: str,
+    allowed_modalities: set[str] | list[str] | tuple[str, ...],
+    filename: str | None = None,
+    material_id: str | None = None,
+) -> dict[str, Any]:
+    mime = str(content_type or "application/octet-stream").split(";", 1)[0].strip().lower()
+    modality_label = _MODALITY_LABELS.get(modality, modality)
+    file_kind = _MIME_LABELS.get(mime, modality_label)
+    allowed_sorted = sorted({str(x).strip().lower() for x in allowed_modalities if str(x).strip()})
+    allowed_labels = format_modality_labels(allowed_sorted)
+    supported_text = "、".join(allowed_labels) if allowed_labels else "无"
+    file_desc = f"文件：{filename}，类型：{mime}" if filename else f"类型：{mime}"
+    message = (
+        f"模型「{model}」不支持{file_kind}输入（{file_desc}）；"
+        f"当前模型仅支持：{supported_text}。"
+    )
+    detail: dict[str, Any] = {
+        "code": "MATERIAL_MODALITY_UNSUPPORTED",
+        "message": message,
+        "model": model,
+        "modality": modality,
+        "modality_label": modality_label,
+        "content_type": mime,
+        "allowed_modalities": allowed_sorted,
+        "allowed_modality_labels": allowed_labels,
+    }
+    if filename:
+        detail["filename"] = filename
+    if material_id:
+        detail["material_id"] = material_id
+    return detail
+
+
+def _contract_allowed_modalities(contract: dict[str, Any] | None) -> set[str]:
+    if not isinstance(contract, dict):
+        return set()
+    return {
+        str(x).strip().lower()
+        for x in (contract.get("input_modalities") or [])
+        if str(x).strip()
+    }
+
+
+def _material_supported_by_contract(content_type: Any, contract: dict[str, Any] | None) -> tuple[bool, str, set[str]]:
+    allowed = _contract_allowed_modalities(contract)
+    mime = str(content_type or "application/octet-stream").split(";", 1)[0].strip().lower()
+    modality = _material_modality(mime)
+    if mime == DOCX and projection_authorized(contract):
+        modality = "text"
+    if not allowed or modality in allowed:
+        return True, modality, allowed
+    return False, modality, allowed
+
+
+def check_material_modality_for_contracts(
+    *,
+    contracts: list[dict[str, Any]] | tuple[dict[str, Any], ...],
+    model: str,
+    content_type: Any,
+    filename: str | None = None,
+    material_id: str | None = None,
+) -> dict[str, Any] | None:
+    """Return a structured client error detail if none of the eligible contracts allow the material."""
+    if not contracts:
+        return None
+    allowed_union: set[str] = set()
+    last_modality = _material_modality(content_type)
+    for contract in contracts:
+        supported, modality, allowed = _material_supported_by_contract(content_type, contract)
+        last_modality = modality
+        allowed_union.update(allowed)
+        if supported:
+            return None
+    if not allowed_union:
+        return None
+    return build_material_modality_error_detail(
+        model=model,
+        content_type=content_type,
+        modality=last_modality,
+        allowed_modalities=allowed_union,
+        filename=filename,
+        material_id=material_id,
+    )
+
 async def _store_request_json_artifact(
     services,
     *,
@@ -119,20 +228,16 @@ async def _validate_materials_for_route(
             )
             raise ExecutionRequestError(status_code=409, detail={
                 "code": "MATERIAL_NOT_USABLE",
+                "message": "提交的材料当前不可用或尚未准备就绪，请检查状态或重新上传后再试。",
                 "material_id": material_id,
+                **({"filename": material.get("filename")} if isinstance(material, dict) and material.get("filename") else {}),
             })
 
         contract = route.capability_contract if isinstance(route.capability_contract, dict) else {}
-        allowed_modalities = {
-            str(x).strip().lower()
-            for x in (contract.get("input_modalities") or [])
-            if str(x).strip()
-        }
-        modality = _material_modality(material.get("content_type"))
-        if (str(material.get("content_type") or "").split(";", 1)[0].lower() == DOCX
-                and projection_authorized(contract)):
-            modality = "text"
-        if allowed_modalities and modality not in allowed_modalities:
+        supported, modality, allowed_modalities = _material_supported_by_contract(
+            material.get("content_type"), contract
+        )
+        if not supported:
             log_warning(
                 logger,
                 "material_capability_validation_failed",
@@ -148,11 +253,14 @@ async def _validate_materials_for_route(
             )
             raise ExecutionRequestError(
                 status_code=409,
-                detail={
-                    "code": "MATERIAL_MODALITY_UNSUPPORTED",
-                    "material_id": material_id,
-                    "modality": modality,
-                },
+                detail=build_material_modality_error_detail(
+                    model=route.model,
+                    content_type=material.get("content_type"),
+                    modality=modality,
+                    allowed_modalities=allowed_modalities,
+                    filename=str(material.get("filename") or "") or None,
+                    material_id=material_id,
+                ),
             )
 
         desired_binding = None
@@ -199,7 +307,7 @@ async def _validate_materials_for_route(
             status_code=409,
             detail={
                 "code": "MATERIAL_UNREACHABLE_FOR_SCOPE",
-                "message": "Material is not bound to the Session route and has no fallback bytes for rebinding",
+                "message": "提交的材料未绑定当前可用模型渠道且缺少可恢复副本，请重新上传后再试。",
                 "material_id": material_id,
                 "recovery": "MATERIAL_REUPLOAD_REQUIRED",
             },

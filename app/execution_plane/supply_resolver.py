@@ -19,7 +19,7 @@ def _account_identity(resolver, connection_id: str) -> str:
     ])
 
 
-def resolve_supply_group(resolver, request, initial, policy, *, qualification_failures=None):
+def resolve_supply_group(resolver, request, initial, policy, *, qualification_failures=None, qualification_details=None):
     from app.execution_plane.route_resolver import RouteResolutionError
 
     if not initial.supply_group_id:
@@ -39,6 +39,7 @@ def resolve_supply_group(resolver, request, initial, policy, *, qualification_fa
                 requirements=request.capability_requirements.model_dump(mode="json"),
                 offering_id=entry.offering_id,
                 qualification_failures=qualification_failures,
+                qualification_details=qualification_details,
             )
         except RouteResolutionError:
             if entry.unavailable_action == "reject_new_session":

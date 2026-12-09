@@ -232,30 +232,49 @@ class ChatCompletionsV2Adapter:
                 begin, end = source_markers(material_id, filename, upgraded=normalization_active())
                 items.append(("text", f"{begin}\n{text}\n{end}"))
             elif mime.startswith("image/"):
-                if not allowed_modalities:
-                    raise ProviderRequestError(
-                        "MATERIAL_REPRESENTATION_UNSUPPORTED",
-                        f"Chat Completions connection only has a verified text-material contract; unsupported {mime!r} for {filename}",
+                if not allowed_modalities or "image" not in allowed_modalities:
+                    from app.execution_plane.acceptance_support import build_material_modality_error_detail
+
+                    model_name = str(context.snapshot.get("model") or "当前模型")
+                    code = (
+                        "MATERIAL_REPRESENTATION_UNSUPPORTED"
+                        if not allowed_modalities
+                        else "MATERIAL_MODALITY_UNSUPPORTED"
                     )
-                if "image" not in allowed_modalities:
-                    raise ProviderRequestError(
-                        "MATERIAL_MODALITY_UNSUPPORTED",
-                        f"Capability contract does not support image material {filename} ({mime})",
+                    detail = build_material_modality_error_detail(
+                        model=model_name,
+                        content_type=mime,
+                        modality="image",
+                        allowed_modalities=allowed_modalities or {"text"},
+                        filename=filename,
+                        material_id=material_id,
                     )
+                    raise ProviderRequestError(code, str(detail["message"]))
                 data = resolved.data or b""
                 if not data:
                     raise ProviderRequestError(
                         "MATERIAL_BINDING_INVALID",
-                        f"Image material {filename} ({material_id}) has empty payload",
+                        f"图片材料 payload 为空：{filename} ({material_id})",
                     )
                 encoded = base64.b64encode(data).decode("ascii")
                 has_image = True
                 items.append(("image_url", {"url": f"data:{mime};base64,{encoded}"}))
             else:
-                raise ProviderRequestError(
-                    "MATERIAL_REPRESENTATION_UNSUPPORTED",
-                    f"Chat Completions connection has no verified material representation for {mime!r} for {filename}",
+                from app.execution_plane.acceptance_support import (
+                    _material_modality,
+                    build_material_modality_error_detail,
                 )
+
+                model_name = str(context.snapshot.get("model") or "当前模型")
+                detail = build_material_modality_error_detail(
+                    model=model_name,
+                    content_type=mime,
+                    modality=_material_modality(mime),
+                    allowed_modalities=allowed_modalities or {"text"},
+                    filename=filename,
+                    material_id=material_id,
+                )
+                raise ProviderRequestError("MATERIAL_REPRESENTATION_UNSUPPORTED", str(detail["message"]))
         if not has_image:
             material_text = "\n\n".join(value for _, value in items)
             return f"{material_text}\n\n{query}" if material_text else query

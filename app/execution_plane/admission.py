@@ -8,16 +8,17 @@ def reservation_scope(snapshot, connection_id):
     c=snapshot.connection(connection_id)
     return stable_hash([c.channel_id,c.account_id,c.project_id,c.region])
 
-async def qualify_candidates(services, body):
+async def qualify_candidates_with_details(services, body):
     resolver=services.route_resolver
     failures={}
+    details={}
     provider_raw=body.provider.strip().lower() if body.provider is not None else None
     provider=_PROVIDER_ALIASES.get(provider_raw,provider_raw) if provider_raw is not None else None
     if provider_raw is not None and not provider:
-        return failures
+        return failures,details
     candidates=resolver.catalog.candidates(provider=provider,model=body.model,deployment_id=services.settings.deployment_id)
     if provider is None and len({entry.provider.lower() for entry in candidates}) > 1:
-        return failures
+        return failures,details
     for entry in candidates:
         policy=entry.quota
         c=resolver.config_snapshot.connection(entry.connection_id)
@@ -32,5 +33,15 @@ async def qualify_candidates(services, body):
                 tenant_id=body.tenant_id,conversation_hash=body.conversation_hash,route=route)
         except (RouteResolutionError,ExecutionRequestError) as exc:
             detail=getattr(exc,'detail',{})
-            failures[entry.offering_id]=getattr(exc,'code',None) or (detail.get('code') if isinstance(detail,dict) else None) or 'material_unreachable_for_scope'
+            code=getattr(exc,'code',None) or (detail.get('code') if isinstance(detail,dict) else None) or 'material_unreachable_for_scope'
+            failures[entry.offering_id]=code
+            if isinstance(detail, dict):
+                safe_keys = ("code", "message", "model", "material_id", "filename", "content_type",
+                             "modality", "modality_label", "allowed_modalities", "allowed_modality_labels")
+                details[entry.offering_id] = {k: detail[k] for k in safe_keys if k in detail}
+    return failures,details
+
+
+async def qualify_candidates(services, body):
+    failures, _ = await qualify_candidates_with_details(services, body)
     return failures

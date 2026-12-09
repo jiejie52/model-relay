@@ -7,7 +7,7 @@ from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
-RELAY_VERSION = "10.13.1"
+RELAY_VERSION = "10.14.0"
 BUILD_GIT_SHA = os.getenv("BUILD_GIT_SHA", "unknown")
 
 
@@ -164,6 +164,9 @@ class Settings(BaseSettings):
     upstream_pool_timeout_seconds: float = 30.0
 
     supabase_timeout_seconds: float = 60.0
+    supabase_storage_put_max_attempts: int = Field(3, ge=1, le=5)
+    supabase_storage_put_retry_base_seconds: float = Field(0.25, ge=0.05, le=5.0)
+    supabase_storage_put_retry_max_seconds: float = Field(2.0, ge=0.1, le=15.0)
 
     # Relay 3.1 Stateful Cache pre-dispatch budget. These calls are resource
     # preparation only; model inference remains governed by the normal upstream

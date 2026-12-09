@@ -138,6 +138,7 @@ class RouteResolutionError(RuntimeError):
         purpose: str,
         internal_connection_id: str | None = None,
         internal_reason: str | None = None,
+        public_extra: dict[str, Any] | None = None,
     ) -> None:
         super().__init__(message)
         self.code = code
@@ -147,15 +148,18 @@ class RouteResolutionError(RuntimeError):
         self.purpose = purpose
         self.internal_connection_id = internal_connection_id
         self.internal_reason = internal_reason
+        self.public_extra = dict(public_extra) if isinstance(public_extra, dict) else {}
 
     def public_detail(self) -> dict[str, Any]:
-        return {
+        detail = {
+            **self.public_extra,
             "code": self.code,
             "message": self.message,
             "provider": self.provider,
             "model": self.model,
             "purpose": self.purpose,
         }
+        return detail
 
 
 class RouteResolver:
@@ -298,6 +302,39 @@ class RouteResolver:
             unavailable_route_count=len(unavailable),
         )
 
+    def eligible_capability_contracts(
+        self,
+        *,
+        provider: str | None = None,
+        model: str,
+    ) -> list[dict[str, Any]]:
+        """Return capability contracts for all currently ready/enabled candidates of a model."""
+        provider_specified = provider is not None
+        provider_raw = str(provider).strip().lower() if provider_specified else ""
+        provider_n = _PROVIDER_ALIASES.get(provider_raw, provider_raw) if provider_specified else ""
+        model_n = str(model or "").strip()
+        if not model_n or (provider_specified and not provider_n):
+            return []
+        candidates = self.catalog.candidates(
+            provider=provider_n if provider_specified else None,
+            model=model_n,
+            deployment_id=self.settings.deployment_id,
+        )
+        contracts: list[dict[str, Any]] = []
+        for entry in candidates:
+            supply = self.config_snapshot.supplies.get(entry.offering_id, {}) if self.config_snapshot else {}
+            state = (supply.get("metadata") or {}).get("deployment_validation_state")
+            if state and state != "ready":
+                continue
+            if not self._connection_is_enabled(entry.connection_id):
+                continue
+            configured, _ = self._connection_configuration(entry.connection_id)
+            if not configured or self.providers.describe(entry.connection_id) is None:
+                continue
+            if isinstance(entry.capability_contract, dict) and entry.capability_contract:
+                contracts.append(dict(entry.capability_contract))
+        return contracts
+
     def resolve(
         self,
         *,
@@ -307,6 +344,7 @@ class RouteResolver:
         requirements: dict[str, Any] | None = None,
         offering_id: str | None = None,
         qualification_failures: dict[str, str] | None = None,
+        qualification_details: dict[str, dict[str, Any]] | None = None,
     ) -> RouteBinding:
         provider_specified = provider is not None
         provider_raw = str(provider).strip().lower() if provider_specified else ""
@@ -479,6 +517,7 @@ class RouteResolver:
                     model=model_n,
                     purpose=purpose_n,
                     rejections=rejections,
+                    qualification_details=qualification_details,
                 )
 
             # A rejected entry with fail-closed policy blocks any lower rank.
@@ -737,7 +776,13 @@ class RouteResolver:
             )
             raise
 
-    def resolve_on_session_create(self, request: Any, *, qualification_failures=None) -> tuple[RouteBinding, dict[str, Any] | None, str]:
+    def resolve_on_session_create(
+        self,
+        request: Any,
+        *,
+        qualification_failures=None,
+        qualification_details=None,
+    ) -> tuple[RouteBinding, dict[str, Any] | None, str]:
         from app.execution_plane.supply_resolver import context_settings, resolve_supply_group
 
         policy = context_settings(request.context_policy)
@@ -745,8 +790,16 @@ class RouteResolver:
             provider=request.provider, model=request.model, purpose="session",
             requirements=request.capability_requirements.model_dump(mode="json"),
             qualification_failures=qualification_failures,
+            qualification_details=qualification_details,
         )
-        return resolve_supply_group(self, request, initial, policy, qualification_failures=qualification_failures)
+        return resolve_supply_group(
+            self,
+            request,
+            initial,
+            policy,
+            qualification_failures=qualification_failures,
+            qualification_details=qualification_details,
+        )
 
     def materialize_on_first_request(self, session: dict[str, Any], request: Any) -> dict[str, Any]:
         from app.execution_plane.supply_resolver import materialize_supply_group
@@ -774,6 +827,7 @@ class RouteResolver:
         model: str,
         purpose: str,
         rejections: list[tuple[RouteEntry, str, str | None]],
+        qualification_details: dict[str, dict[str, Any]] | None = None,
     ) -> RouteResolutionError:
         if not rejections:
             return RouteResolutionError(
@@ -795,22 +849,78 @@ class RouteResolver:
                 internal_reason=detail or reason,
             )
         client_admission_messages = {
-            "MATERIAL_MODALITY_UNSUPPORTED": "Submitted material modality is not supported by eligible supplies",
-            "MATERIAL_NOT_USABLE": "Submitted material is not usable for session creation",
-            "MATERIAL_UNREACHABLE_FOR_SCOPE": "Material is not reachable for eligible supplies and has no fallback bytes",
+            "MATERIAL_MODALITY_UNSUPPORTED": f"模型「{model}」不支持所提交的文件类型。",
+            "MATERIAL_NOT_USABLE": "提交的材料当前不可用或尚未准备就绪，请检查状态或重新上传后再试。",
+            "MATERIAL_UNREACHABLE_FOR_SCOPE": "提交的材料未绑定当前可用模型渠道且缺少可恢复副本，请重新上传后再试。",
         }
-        if (
-            all(item[1] == "admission_ineligible" for item in rejections)
-            and detail in client_admission_messages
-        ):
+        material_rejections = [
+            item for item in rejections
+            if item[1] == "admission_ineligible" and item[2] in client_admission_messages
+        ]
+        if material_rejections:
+            selected_item = next(
+                (item for item in material_rejections if item[2] == "MATERIAL_MODALITY_UNSUPPORTED"),
+                material_rejections[0],
+            )
+            first_mat, reason_mat, target_code = selected_item
+            assert target_code is not None
+            extra: dict[str, Any] = {}
+            message = client_admission_messages[target_code]
+            details_map = qualification_details if isinstance(qualification_details, dict) else {}
+            same_code_rejections = [item for item in material_rejections if item[2] == target_code]
+            matched_detail = next(
+                (
+                    details_map[item[0].offering_id]
+                    for item in same_code_rejections
+                    if item[0].offering_id
+                    and isinstance(details_map.get(item[0].offering_id), dict)
+                    and details_map[item[0].offering_id].get("code") == target_code
+                ),
+                None,
+            )
+            if target_code == "MATERIAL_MODALITY_UNSUPPORTED" and matched_detail:
+                from app.execution_plane.acceptance_support import build_material_modality_error_detail
+
+                allowed_union: set[str] = set()
+                for entry, _, _ in same_code_rejections:
+                    contract = entry.capability_contract if isinstance(entry.capability_contract, dict) else {}
+                    allowed_union.update(
+                        str(x).strip().lower()
+                        for x in (contract.get("input_modalities") or [])
+                        if str(x).strip()
+                    )
+                if not allowed_union:
+                    allowed_union.update(
+                        str(x).strip().lower()
+                        for x in (matched_detail.get("allowed_modalities") or [])
+                        if str(x).strip()
+                    )
+                rendered = build_material_modality_error_detail(
+                    model=model,
+                    content_type=matched_detail.get("content_type"),
+                    modality=str(matched_detail.get("modality") or "binary"),
+                    allowed_modalities=allowed_union,
+                    filename=matched_detail.get("filename"),
+                    material_id=matched_detail.get("material_id"),
+                )
+                message = rendered["message"]
+                extra = rendered
+            elif matched_detail:
+                extra = {
+                    k: v for k, v in matched_detail.items()
+                    if k in {"material_id", "filename", "content_type", "modality", "modality_label"}
+                }
+                if isinstance(matched_detail.get("message"), str) and matched_detail["message"]:
+                    message = matched_detail["message"]
             return RouteResolutionError(
-                detail,
-                client_admission_messages[detail],
+                target_code,
+                message,
                 provider=provider,
                 model=model,
                 purpose=purpose,
-                internal_connection_id=first.connection_id,
-                internal_reason=detail or reason,
+                internal_connection_id=first_mat.connection_id,
+                internal_reason=target_code or reason_mat,
+                public_extra=extra,
             )
         mapping = {
             'supply_not_ready': ('ROUTE_SUPPLY_NOT_READY','Supply is not ready; check configuration diagnostics'),
