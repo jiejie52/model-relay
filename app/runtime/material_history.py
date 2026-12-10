@@ -1,10 +1,12 @@
 """Verify resources referenced by immutable history without rebinding them."""
+import asyncio
 from datetime import datetime, timedelta, timezone
 import logging
 
 from app.core.idempotency import stable_hash
 from app.core.material_placement import verify_placement, route_identity
 from app.core.provider_binding_state import provider_binding_state_failure_reason
+from app.materials.resolver import current_material_io_cache
 from app.observability import error as log_error
 from app.protocol_adapters.base import ProviderRequestError
 from app.utils import utcnow
@@ -58,7 +60,101 @@ def _log_binding_validation_failure(state, snapshot, row, reason, *, historical,
     )
 
 
-async def checked_binding(repo, snapshot, state, *, historical):
+async def _prefetch_checked_binding_inputs(repo, snapshots, state):
+    """Batch-prefetch materials and provider bindings needed by ``checked_binding``."""
+    identity = route_identity(state.session)
+    cache = current_material_io_cache()
+    materials_by_id = dict(cache.materials_by_id) if cache is not None else {}
+    bindings_by_key = {}
+
+    matching = [
+        snap for snap in (snapshots or ())
+        if (
+            snap.get("connection_id") == identity.get("connection_id")
+            and snap.get("account_scope_hash") == identity.get("account_scope_id")
+        )
+    ]
+    if not matching:
+        return materials_by_id, bindings_by_key
+
+    tenant_id = state.request_row["tenant_id"]
+    conversation_hash = state.request_row["conversation_hash"]
+    missing_mids = [
+        str(s["material_id"])
+        for s in matching
+        if s.get("material_id") and str(s["material_id"]) not in materials_by_id
+    ]
+    missing_mids = list(dict.fromkeys(missing_mids))
+
+    binding_groups = {}
+    for snap in matching:
+        if snap.get("representation") == "gemini_inline_data" or not snap.get("material_id"):
+            continue
+        group_key = (snap.get("purpose"), snap.get("representation"))
+        binding_groups.setdefault(group_key, []).append(str(snap["material_id"]))
+
+    async def _load_materials():
+        if not missing_mids:
+            return {}
+        if hasattr(repo, "get_materials_map"):
+            return await repo.get_materials_map(
+                missing_mids, tenant_id=tenant_id, conversation_hash=conversation_hash
+            )
+        rows = await asyncio.gather(
+            *(repo.get_material(mid, tenant_id=tenant_id, conversation_hash=conversation_hash) for mid in missing_mids)
+        )
+        return {mid: row for mid, row in zip(missing_mids, rows) if row}
+
+    async def _load_bindings(group_key, mids):
+        purpose, representation = group_key
+        dedup_mids = list(dict.fromkeys(mids))
+        if hasattr(repo, "get_provider_bindings_map"):
+            fetched = await repo.get_provider_bindings_map(
+                dedup_mids,
+                connection_id=identity["connection_id"],
+                account_scope_hash=identity["account_scope_id"],
+                purpose=purpose,
+                representation=representation,
+            )
+        else:
+            rows = await asyncio.gather(
+                *(
+                    repo.get_provider_binding(
+                        material_id=mid,
+                        connection_id=identity["connection_id"],
+                        account_scope_hash=identity["account_scope_id"],
+                        purpose=purpose,
+                        representation=representation,
+                    )
+                    for mid in dedup_mids
+                )
+            )
+            fetched = {mid: row for mid, row in zip(dedup_mids, rows) if row}
+        return group_key, fetched
+
+    tasks = [_load_materials()] + [_load_bindings(gk, mids) for gk, mids in binding_groups.items()]
+    results = await asyncio.gather(*tasks)
+    loaded_materials = results[0]
+    if loaded_materials:
+        materials_by_id.update(loaded_materials)
+        if cache is not None:
+            cache.materials_by_id.update(loaded_materials)
+    for gk, fetched in results[1:]:
+        purpose, representation = gk
+        for mid, row in fetched.items():
+            bindings_by_key[(mid, purpose, representation)] = row
+    return materials_by_id, bindings_by_key
+
+
+async def checked_binding(
+    repo,
+    snapshot,
+    state,
+    *,
+    historical,
+    prefetched_materials=None,
+    prefetched_bindings=None,
+):
     code = "HISTORICAL_MATERIAL_BINDING_EXPIRED" if historical else "MATERIAL_BINDING_INVALID"
     identity = route_identity(state.session)
     if (snapshot.get("connection_id") != identity["connection_id"]
@@ -69,10 +165,15 @@ async def checked_binding(repo, snapshot, state, *, historical):
         )
         raise ProviderRequestError(code, "Material binding differs from frozen execution scope")
 
-    material = await repo.get_material(
-        snapshot["material_id"],
-        tenant_id=state.request_row["tenant_id"],
-        conversation_hash=state.request_row["conversation_hash"],
+    mid = str(snapshot["material_id"])
+    material = (
+        prefetched_materials.get(mid)
+        if isinstance(prefetched_materials, dict)
+        else await repo.get_material(
+            mid,
+            tenant_id=state.request_row["tenant_id"],
+            conversation_hash=state.request_row["conversation_hash"],
+        )
     )
     if (not material or material.get("sha256") != snapshot.get("content_sha256")
             or material.get("status") in {"failed", "deleted", "reupload_required"}):
@@ -85,12 +186,17 @@ async def checked_binding(repo, snapshot, state, *, historical):
     if snapshot.get("representation") == "gemini_inline_data":
         return {**snapshot, "provider_binding_id": None}
 
-    row = await repo.get_provider_binding(
-        material_id=snapshot["material_id"],
-        connection_id=identity["connection_id"],
-        account_scope_hash=identity["account_scope_id"],
-        purpose=snapshot.get("purpose"),
-        representation=snapshot.get("representation"),
+    bind_key = (mid, snapshot.get("purpose"), snapshot.get("representation"))
+    row = (
+        prefetched_bindings.get(bind_key)
+        if isinstance(prefetched_bindings, dict)
+        else await repo.get_provider_binding(
+            material_id=mid,
+            connection_id=identity["connection_id"],
+            account_scope_hash=identity["account_scope_id"],
+            purpose=snapshot.get("purpose"),
+            representation=snapshot.get("representation"),
+        )
     )
     if not row:
         _log_binding_validation_failure(
@@ -143,7 +249,7 @@ async def verify_and_pin_historical(repo, state):
     if (state.snapshot.get("model_history_visible") is False
             or placement.get("context_policy") in ("explicit", "session_materials_only")):
         return []
-    result = []
+    unique_bindings = []
     seen = set()
     for occurrence in placement["verified_history_occurrences"]:
         binding = occurrence["binding"]
@@ -151,14 +257,42 @@ async def verify_and_pin_historical(repo, state):
         if key in seen:
             continue
         seen.add(key)
-        result.append(await checked_binding(repo, binding, state, historical=True))
+        unique_bindings.append(binding)
+    prefetched_materials, prefetched_bindings = await _prefetch_checked_binding_inputs(
+        repo, unique_bindings, state
+    )
+    result = []
+    for binding in unique_bindings:
+        result.append(
+            await checked_binding(
+                repo,
+                binding,
+                state,
+                historical=True,
+                prefetched_materials=prefetched_materials,
+                prefetched_bindings=prefetched_bindings,
+            )
+        )
     return result
 
 
 async def bind_for_current_turn(binder, state, bind_legacy):
     # This callback consumes only the IDs already chosen by the execution plane.
     await bind_legacy(state)
-    snapshots = [await checked_binding(binder.repo, b, state, historical=False) for b in state.material_bindings]
+    prefetched_materials, prefetched_bindings = await _prefetch_checked_binding_inputs(
+        binder.repo, state.material_bindings, state
+    )
+    snapshots = [
+        await checked_binding(
+            binder.repo,
+            b,
+            state,
+            historical=False,
+            prefetched_materials=prefetched_materials,
+            prefetched_bindings=prefetched_bindings,
+        )
+        for b in state.material_bindings
+    ]
     # The installed binding must include the pin identity. bind_for_plan installs
     # the original snapshot; the enriched pin references are separate sealed facts.
     state.historical_pinned_bindings = await binder.verify_and_pin_historical(state)

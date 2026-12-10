@@ -35,7 +35,11 @@ from app.execution_plane.contracts import FrozenExecutionPlan
 
 logger = logging.getLogger("model-relay-execution-plane")
 
-from app.execution_plane.acceptance_support import _store_request_json_artifact, _validate_materials_for_route
+from app.execution_plane.acceptance_support import (
+    _store_request_json_artifact,
+    _validate_materials_for_route,
+    prefetch_materials_for_validation,
+)
 
 class RequestAcceptor:
     def __init__(self, services):
@@ -339,6 +343,7 @@ class RequestAcceptor:
             if not needs_replay_certificate or native_model in (interactions_rules.get("native_thought_replay_models") or ()):
                 effective_wire_protocol = "gemini_native"
         mode = settings.material_placement_mode
+        material_snapshot = None
         if placement_enabled(session, placement_profile, mode):
             artifacts = ExecutionArtifacts(repo, services.storage, settings)
             placement_history = (await artifacts.load_json(session["history_object_id"],
@@ -347,7 +352,17 @@ class RequestAcceptor:
             if not isinstance(ledger, list) or any(not isinstance(o, dict) or not isinstance(o.get("material_id"), str) for o in ledger):
                 raise ExecutionRequestError(409, {"code": "HISTORY_MATERIAL_OCCURRENCE_CORRUPTED"})
             check_ids = list(dict.fromkeys(effective_material_ids + [o["material_id"] for o in ledger]))
-            canonical_rows = await repo.get_materials(check_ids, tenant_id=tenant_id, conversation_hash=conversation_hash)
+            material_snapshot = await prefetch_materials_for_validation(
+                services,
+                material_ids=check_ids,
+                tenant_id=tenant_id,
+                conversation_hash=conversation_hash,
+            )
+            canonical_rows = [
+                material_snapshot.materials_by_id[str(mid)]
+                for mid in check_ids
+                if str(mid) in material_snapshot.materials_by_id
+            ]
             try:
                 placement_plan = plan_effective_materials(session=session, explicit_material_ids=body.material_ids,
                     history=placement_history, profile=placement_profile, material_rows=canonical_rows,
@@ -370,6 +385,14 @@ class RequestAcceptor:
         elif mode == "shadow" and placement_profile.get("supports_native_history_material_reuse"):
             log_info(logger, "material_placement_shadow", session_id=str(session_id),
                 verified_ledger_available=bool(session.get("committed_material_ledger")), actual_contract="material-placement/1")
+
+        if material_snapshot is None and effective_material_ids:
+            material_snapshot = await prefetch_materials_for_validation(
+                services,
+                material_ids=effective_material_ids,
+                tenant_id=tenant_id,
+                conversation_hash=conversation_hash,
+            )
 
         session_metadata = session.get("metadata") if isinstance(session.get("metadata"), dict) else {}
         frozen_route = session_metadata.get("_relay_route") if isinstance(session_metadata.get("_relay_route"), dict) else {}
@@ -413,14 +436,17 @@ class RequestAcceptor:
                 tenant_id=tenant_id,
                 conversation_hash=conversation_hash,
                 route=session_route,
+                snapshot=material_snapshot,
             )
 
         material_hashes: dict[str, str] = {}
         material_rows: list[dict[str, Any]] = []
         material_total_bytes = 0
         for material_id in effective_material_ids:
-            material = await repo.get_material(
-                material_id, tenant_id=tenant_id, conversation_hash=conversation_hash
+            material = (
+                material_snapshot.materials_by_id.get(str(material_id))
+                if material_snapshot is not None
+                else None
             )
             if not material or material.get("status") in {"failed", "deleted", "reupload_required", "receiving", "binding"}:
                 raise ExecutionRequestError(status_code=409, detail=f"Material is not usable: {material_id}")

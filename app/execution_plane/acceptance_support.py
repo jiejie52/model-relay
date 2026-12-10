@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+from dataclasses import dataclass, field
 import hashlib
 import logging
 from typing import Any
@@ -198,6 +200,106 @@ def _material_modality(content_type: Any) -> str:
     return "binary"
 
 
+@dataclass
+class MaterialValidationSnapshot:
+    """Request-scoped immutable-view cache for execution-plane material validation."""
+
+    tenant_id: str
+    conversation_hash: str
+    materials_by_id: dict[str, dict[str, Any]]
+    fallbacks_by_id: dict[str, dict[str, Any]]
+    bindings_by_scope: dict[tuple[str, str], dict[str, dict[str, Any]]] = field(default_factory=dict)
+    _fetched_binding_ids: dict[tuple[str, str], set[str]] = field(default_factory=dict)
+
+    async def bindings_for(
+        self,
+        repo: Any,
+        material_ids: list[str],
+        *,
+        connection_id: str,
+        account_scope_hash: str,
+    ) -> dict[str, dict[str, Any]]:
+        scope_key = (connection_id, account_scope_hash)
+        scope_entry = self.bindings_by_scope.setdefault(scope_key, {})
+        fetched_ids = self._fetched_binding_ids.setdefault(scope_key, set())
+        missing = [
+            str(mid)
+            for mid in dict.fromkeys(material_ids)
+            if str(mid) and str(mid) not in fetched_ids
+        ]
+        if not missing:
+            return scope_entry
+        if hasattr(repo, "get_provider_bindings_map"):
+            fetched = await repo.get_provider_bindings_map(
+                missing,
+                connection_id=connection_id,
+                account_scope_hash=account_scope_hash,
+            )
+            scope_entry.update(fetched)
+        else:
+            rows = await asyncio.gather(
+                *(
+                    repo.get_provider_binding(
+                        material_id=mid,
+                        connection_id=connection_id,
+                        account_scope_hash=account_scope_hash,
+                    )
+                    for mid in missing
+                )
+            )
+            for mid, row in zip(missing, rows):
+                if row:
+                    scope_entry[mid] = row
+        fetched_ids.update(missing)
+        return scope_entry
+
+
+async def _fallback_gather_materials(
+    repo: Any,
+    material_ids: list[str],
+    tenant_id: str,
+    conversation_hash: str,
+) -> dict[str, dict[str, Any]]:
+    rows = await asyncio.gather(
+        *(
+            repo.get_material(mid, tenant_id=tenant_id, conversation_hash=conversation_hash)
+            for mid in material_ids
+        )
+    )
+    return {mid: row for mid, row in zip(material_ids, rows) if row}
+
+
+async def _fallback_gather_fallbacks(repo: Any, material_ids: list[str]) -> dict[str, dict[str, Any]]:
+    rows = await asyncio.gather(*(repo.get_material_fallback(mid) for mid in material_ids))
+    return {mid: row for mid, row in zip(material_ids, rows) if row}
+
+
+async def prefetch_materials_for_validation(
+    services: Any,
+    *,
+    material_ids: list[str],
+    tenant_id: str,
+    conversation_hash: str,
+) -> MaterialValidationSnapshot:
+    """Concurrently prefetch ``relay_materials`` and ``material_fallback_objects`` once per request."""
+    unique_ids = [str(x) for x in dict.fromkeys(material_ids or ()) if str(x)]
+    if not unique_ids:
+        return MaterialValidationSnapshot(tenant_id, conversation_hash, {}, {})
+    repo = services.repo
+    mat_coro = (
+        repo.get_materials_map(unique_ids, tenant_id=tenant_id, conversation_hash=conversation_hash)
+        if hasattr(repo, "get_materials_map")
+        else _fallback_gather_materials(repo, unique_ids, tenant_id, conversation_hash)
+    )
+    fb_coro = (
+        repo.get_material_fallbacks_map(unique_ids)
+        if hasattr(repo, "get_material_fallbacks_map")
+        else _fallback_gather_fallbacks(repo, unique_ids)
+    )
+    materials_map, fallbacks_map = await asyncio.gather(mat_coro, fb_coro)
+    return MaterialValidationSnapshot(tenant_id, conversation_hash, materials_map, fallbacks_map)
+
+
 async def _validate_materials_for_route(
     services,
     *,
@@ -205,13 +307,29 @@ async def _validate_materials_for_route(
     tenant_id: str,
     conversation_hash: str,
     route: RouteBinding,
+    snapshot: MaterialValidationSnapshot | None = None,
 ) -> None:
+    if not material_ids:
+        return
     repo = services.repo
-    file_adapter = services.provider_files.maybe_get(route.connection_id)
-    for material_id in material_ids:
-        material = await repo.get_material(
-            material_id, tenant_id=tenant_id, conversation_hash=conversation_hash
+    if snapshot is None:
+        snapshot = await prefetch_materials_for_validation(
+            services,
+            material_ids=material_ids,
+            tenant_id=tenant_id,
+            conversation_hash=conversation_hash,
         )
+    file_adapter = services.provider_files.maybe_get(route.connection_id)
+    bindings_map: dict[str, dict[str, Any]] = {}
+    if file_adapter is not None:
+        bindings_map = await snapshot.bindings_for(
+            repo,
+            material_ids,
+            connection_id=route.connection_id,
+            account_scope_hash=file_adapter.account_scope_hash,
+        )
+    for material_id in material_ids:
+        material = snapshot.materials_by_id.get(str(material_id))
         if not material or material.get("status") in {
             "failed", "deleted", "reupload_required", "receiving", "binding"
         }:
@@ -263,19 +381,14 @@ async def _validate_materials_for_route(
                 ),
             )
 
-        desired_binding = None
         if file_adapter is not None:
-            desired_binding = await repo.get_provider_binding(
-                material_id=material_id,
-                connection_id=route.connection_id,
-                account_scope_hash=file_adapter.account_scope_hash,
-            )
+            desired_binding = bindings_map.get(str(material_id))
             from app.execution_plane.material_reachability import binding_reachable
             if binding_reachable(desired_binding,connection_id=route.connection_id,account_scope_hash=file_adapter.account_scope_hash,
                     transports=contract.get('metadata',{}).get('material_transport',{}).get('supported_material_transports',[])):
                 continue
 
-        fallback = await repo.get_material_fallback(material_id)
+        fallback = snapshot.fallbacks_by_id.get(str(material_id))
         if fallback:
             if str(material.get("target_connection_id") or "") != route.connection_id:
                 log_warning(

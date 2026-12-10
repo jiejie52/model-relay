@@ -18,13 +18,23 @@ from app.execution_plane.services import ExecutionRequestError
 
 logger = logging.getLogger("model-relay-execution-plane")
 
-from app.execution_plane.acceptance_support import _validate_materials_for_route
+from app.execution_plane.acceptance_support import (
+    _validate_materials_for_route,
+    prefetch_materials_for_validation,
+)
 
 class SessionManager:
     def __init__(self, services):
         self.services = services
 
-    async def create(self, body: SessionCreateRequest, idempotency_key: str, *, _excluded=None):
+    async def create(
+        self,
+        body: SessionCreateRequest,
+        idempotency_key: str,
+        *,
+        _excluded=None,
+        _material_snapshot=None,
+    ):
         services = self.services
         repo = services.repo
         settings = services.settings
@@ -57,9 +67,19 @@ class SessionManager:
             )
             return existing
 
+        material_snapshot = _material_snapshot
         try:
+            if body.material_ids and material_snapshot is None:
+                material_snapshot = await prefetch_materials_for_validation(
+                    services,
+                    material_ids=body.material_ids,
+                    tenant_id=body.tenant_id,
+                    conversation_hash=body.conversation_hash,
+                )
             from app.execution_plane.admission import qualify_candidates_with_details
-            failures, failure_details = await qualify_candidates_with_details(services, body)
+            failures, failure_details = await qualify_candidates_with_details(
+                services, body, material_snapshot=material_snapshot,
+            )
             failures.update(_excluded or {})
             route, route_group, route_pin_state = services.route_resolver.resolve_on_session_create(
                 body, qualification_failures=failures, qualification_details=failure_details,
@@ -111,6 +131,7 @@ class SessionManager:
             tenant_id=body.tenant_id,
             conversation_hash=body.conversation_hash,
             route=route,
+            snapshot=material_snapshot,
         )
 
         if any(str(key).startswith("_relay_") for key in body.metadata):
@@ -178,7 +199,12 @@ class SessionManager:
             from app.v2_repository import AdmissionUnavailable
             if not isinstance(exc,AdmissionUnavailable): raise
             excluded={**(_excluded or {}),route.offering_id:exc.reason}
-            return await self.create(body,idempotency_key,_excluded=excluded)
+            return await self.create(
+                body,
+                idempotency_key,
+                _excluded=excluded,
+                _material_snapshot=material_snapshot,
+            )
         if str(row['id']) != str(session_id):
             log_info(logger,'session_idempotent_reuse',session_id=row['id'],connection_id=row['connection_id'])
             return row

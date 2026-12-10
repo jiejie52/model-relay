@@ -268,7 +268,7 @@ class ResponsesV2Adapter:
             object_id = frozen.get("object_id")
             obj = None
             if object_id:
-                obj = await self.materials.repo.get_object(
+                obj = await self.materials.get_object_cached(
                     str(object_id),
                     tenant_id=context.tenant_id,
                     conversation_hash=context.conversation_hash,

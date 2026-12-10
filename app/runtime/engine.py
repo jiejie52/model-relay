@@ -12,6 +12,7 @@ from app.runtime.cache_materializer import CacheMaterializer
 from app.core.raw_error import RawErrorRecorder
 from app.persistence.execution_artifacts import ExecutionArtifacts
 from app.observability import now_ms
+from app.materials.resolver import material_io_scope
 from app.runtime.execution_guard import ExecutionGuard, ExecutionLeaseLost, ensure_execution_allowed, current_execution_guard, execution_guard
 
 class RelayRuntimeEngine:
@@ -19,6 +20,7 @@ class RelayRuntimeEngine:
     def __init__(self, repo, storage, providers, materials, bindings, settings, cache_orchestrator=None, continuation_binder=None):
         self.repo, self.storage, self.settings = repo, storage, settings
         self.providers = providers
+        self.materials = materials
         self.artifacts = ExecutionArtifacts(repo, storage, settings)
         self.errors = RawErrorRecorder(repo, storage, settings)
         self.verifier = ConditionVerifier(repo, providers)
@@ -48,6 +50,10 @@ class RelayRuntimeEngine:
         return await self._execute(plan)
 
     async def _execute(self, plan):
+        with material_io_scope():
+            return await self._execute_in_scope(plan)
+
+    async def _execute_in_scope(self, plan):
         state = RuntimeState.from_plan(plan, now_ms())
         try:
             await self.verifier.verify(plan)
@@ -71,6 +77,10 @@ class RelayRuntimeEngine:
             state.failure_stage = "continuation_bind"
             await self.continuation_binder.bind_for_context(state)
             await ensure_execution_allowed(states=("not_sent",))
+            state.failure_stage = "material_prefetch"
+            if self.materials is not None and hasattr(self.materials, "prefetch_for_dispatch"):
+                await self.materials.prefetch_for_dispatch(state)
+                await ensure_execution_allowed(states=("not_sent",))
             state.failure_stage = "cache_assessment"
             await self.projector.project(state)
             state.execution_snapshot = state.snapshot

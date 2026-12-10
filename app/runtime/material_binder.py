@@ -4,6 +4,7 @@ from app.runtime.condition_verifier import route_revision
 from app.protocol_adapters.wire_projection.gemini_physical import uses_inline_cache_transport_layout, uses_request_material_cache_candidates_layout
 
 from datetime import datetime, timezone
+import asyncio
 import base64
 import hashlib
 import logging
@@ -111,13 +112,57 @@ class MaterialBinder:
                         )
             return [dict(item) for item in existing_snapshot]
 
+        unique_ids = [str(x) for x in dict.fromkeys(material_ids or ()) if str(x)]
+        materials_map: dict[str, dict[str, Any]] = {}
+        fallbacks_map: dict[str, dict[str, Any]] = {}
+        bindings_map: dict[str, dict[str, Any]] = {}
+        if unique_ids:
+            mat_coro = (
+                self.repo.get_materials_map(unique_ids, tenant_id=tenant_id, conversation_hash=conversation_hash)
+                if hasattr(self.repo, "get_materials_map")
+                else asyncio.gather(*(self.repo.get_material(mid, tenant_id=tenant_id, conversation_hash=conversation_hash) for mid in unique_ids))
+            )
+            fb_coro = (
+                self.repo.get_material_fallbacks_map(unique_ids)
+                if hasattr(self.repo, "get_material_fallbacks_map")
+                else asyncio.gather(*(self.repo.get_material_fallback(mid) for mid in unique_ids))
+            )
+            coros: list[Any] = [mat_coro, fb_coro]
+            prefetch_scope = adapter.account_scope_hash if adapter is not None else account_scope_id
+            if prefetch_scope:
+                bind_kwargs: dict[str, Any] = {
+                    "connection_id": connection_id,
+                    "account_scope_hash": prefetch_scope,
+                }
+                if adapter is None:
+                    bind_kwargs["purpose"] = "inference_input"
+                bind_coro = (
+                    self.repo.get_provider_bindings_map(unique_ids, **bind_kwargs)
+                    if hasattr(self.repo, "get_provider_bindings_map")
+                    else asyncio.gather(
+                        *(
+                            self.repo.get_provider_binding(material_id=mid, **bind_kwargs)
+                            for mid in unique_ids
+                        )
+                    )
+                )
+                coros.append(bind_coro)
+            fetched = await asyncio.gather(*coros)
+            raw_mats, raw_fbs = fetched[0], fetched[1]
+            materials_map = raw_mats if isinstance(raw_mats, dict) else {mid: r for mid, r in zip(unique_ids, raw_mats) if r}
+            fallbacks_map = raw_fbs if isinstance(raw_fbs, dict) else {mid: r for mid, r in zip(unique_ids, raw_fbs) if r}
+            if prefetch_scope:
+                raw_binds = fetched[2]
+                bindings_map = raw_binds if isinstance(raw_binds, dict) else {mid: r for mid, r in zip(unique_ids, raw_binds) if r}
+            from app.materials.resolver import current_material_io_cache
+            io_cache = current_material_io_cache()
+            if io_cache is not None:
+                io_cache.materials_by_id.update(materials_map)
+                io_cache.fallbacks_by_id.update(fallbacks_map)
+
         materials: list[dict[str, Any]] = []
         for material_id in material_ids:
-            material = await self.repo.get_material(
-                material_id,
-                tenant_id=tenant_id,
-                conversation_hash=conversation_hash,
-            )
+            material = materials_map.get(str(material_id))
             if not material:
                 raise ProviderRequestError("MATERIAL_NOT_FOUND", f"Material not found: {material_id}")
             if material.get("status") in {"failed", "deleted", "reupload_required"}:
@@ -200,13 +245,65 @@ class MaterialBinder:
                 decision_source=gemini_decision.source,
             )
 
+        if adapter is None:
+            prefetched_fallback_bounds: dict[str, dict[str, Any]] = {}
+            docx_authorized = projection_authorized(document_projection_contract)
+            non_docx_ids: list[str] = []
+            seen_non_docx: set[str] = set()
+            for material in materials:
+                mid = str(material["id"])
+                is_docx = str(material.get("content_type") or "").split(";", 1)[0].lower() == DOCX
+                if not fallbacks_map.get(mid):
+                    non_docx_ids = []
+                    break
+                if is_docx and docx_authorized:
+                    continue
+                if account_scope_id and mid not in seen_non_docx:
+                    seen_non_docx.add(mid)
+                    non_docx_ids.append(mid)
+            if account_scope_id and non_docx_ids:
+                bind_sem = asyncio.Semaphore(
+                    min(8, max(2, int(getattr(self.fallback.settings, "supabase_batch_concurrency", 4) or 4) * 2))
+                )
+
+                async def _bind_one(mid: str) -> tuple[str, dict[str, Any]]:
+                    async with bind_sem:
+                        mat_row = materials_map[mid]
+                        fb_row = fallbacks_map[mid]
+                        bound = await self._ensure_responses_fallback_binding(
+                            material=mat_row,
+                            fallback=fb_row,
+                            connection_id=connection_id,
+                            account_scope_hash=account_scope_id,
+                            provider=provider,
+                            protocol=protocol,
+                            transport_policy=transport_policy,
+                            prefetched_binding=bindings_map.get(mid),
+                            prefetched_ready=True,
+                        )
+                        return mid, bound
+
+                bound_pairs = await asyncio.gather(*(_bind_one(mid) for mid in non_docx_ids))
+                prefetched_fallback_bounds = dict(bound_pairs)
+                if io_cache is not None:
+                    for mid, bound in bound_pairs:
+                        cached_mat = io_cache.materials_by_id.get(mid)
+                        if cached_mat is not None:
+                            cached_mat = dict(cached_mat)
+                            cached_mat.update(
+                                status="ready_provider",
+                                binding_generation=bound.get("generation"),
+                                durability="relay_backed",
+                            )
+                            io_cache.materials_by_id[mid] = cached_mat
+
         snapshots: list[dict[str, Any]] = []
         for material in materials:
             material_id = str(material["id"])
 
             if (str(material.get("content_type") or "").split(";", 1)[0].lower() == DOCX
                     and projection_authorized(document_projection_contract)):
-                fallback = await self.repo.get_material_fallback(material_id)
+                fallback = fallbacks_map.get(material_id)
                 if not fallback:
                     raise ProviderRequestError("MATERIAL_REUPLOAD_REQUIRED", "DOCX bridge requires original Relay bytes")
                 try:
@@ -255,6 +352,8 @@ class MaterialBinder:
                             protocol=protocol,
                             transport_policy=transport_policy,
                             projected=projected,
+                            prefetched_binding=bindings_map.get(material_id),
+                            prefetched_ready=True,
                         )
                         snapshots.append(self._snapshot(material, bound))
                         continue
@@ -262,22 +361,26 @@ class MaterialBinder:
                     continue
 
             if adapter is None:
-                fallback = await self.repo.get_material_fallback(material_id)
+                fallback = fallbacks_map.get(material_id)
                 if not fallback:
                     raise ProviderRequestError(
                         "MATERIAL_REUPLOAD_REQUIRED",
                         f"Connection {connection_id} requires Relay fallback bytes but material {material_id} has none",
                     )
                 if account_scope_id:
-                    bound = await self._ensure_responses_fallback_binding(
-                        material=material,
-                        fallback=fallback,
-                        connection_id=connection_id,
-                        account_scope_hash=account_scope_id,
-                        provider=provider,
-                        protocol=protocol,
-                        transport_policy=transport_policy,
-                    )
+                    bound = prefetched_fallback_bounds.get(material_id)
+                    if bound is None:
+                        bound = await self._ensure_responses_fallback_binding(
+                            material=material,
+                            fallback=fallback,
+                            connection_id=connection_id,
+                            account_scope_hash=account_scope_id,
+                            provider=provider,
+                            protocol=protocol,
+                            transport_policy=transport_policy,
+                            prefetched_binding=bindings_map.get(material_id),
+                            prefetched_ready=True,
+                        )
                     snapshots.append(self._snapshot(material, bound))
                     continue
                 snapshots.append(
@@ -299,7 +402,7 @@ class MaterialBinder:
                 gemini_decision is not None
                 and gemini_decision.source == "explicit_auxiliary_inline_direct"
             ):
-                fallback = await self.repo.get_material_fallback(material_id)
+                fallback = fallbacks_map.get(material_id)
                 if fallback:
                     data = await self.fallback.read(fallback)
                     actual_sha = hashlib.sha256(data).hexdigest()
@@ -347,7 +450,7 @@ class MaterialBinder:
                     (mime.startswith("text/") or mime in {"application/json", "application/xml"})
                     and 0 <= raw_size <= aux_inline_max
                 ):
-                    fallback = await self.repo.get_material_fallback(material_id)
+                    fallback = fallbacks_map.get(material_id)
                     if fallback:
                         expected_scope = (
                             adapter.account_scope_hash
@@ -378,11 +481,7 @@ class MaterialBinder:
                         )
                         continue
 
-            binding = await self.repo.get_provider_binding(
-                material_id=material_id,
-                connection_id=connection_id,
-                account_scope_hash=adapter.account_scope_hash,
-            )
+            binding = bindings_map.get(material_id)
 
             if gemini_decision is not None:
                 if configured_transport and gemini_decision.mode == "inline_cache_no_files":
@@ -476,13 +575,30 @@ class MaterialBinder:
                 "files_api_cache_material_ids": list(admitted),
                 "inference_only_session_material_ids": [str(x) for x in candidates if str(x) not in admitted], "cache_candidate_exclusion_reason":
                     "request_material_content_boundary_not_equivalent" if session.get("context_policy") == "explicit" and material_ids else None}
+        unique_proj_ids = [str(mid) for mid in dict.fromkeys(material_ids or ()) if str(mid)]
+        proj_materials_map: dict[str, dict[str, Any]] = {}
+        if unique_proj_ids:
+            if hasattr(self.repo, "get_materials_map"):
+                proj_materials_map = await self.repo.get_materials_map(
+                    unique_proj_ids,
+                    tenant_id=tenant_id,
+                    conversation_hash=conversation_hash,
+                )
+            else:
+                fetched_rows = await asyncio.gather(
+                    *(
+                        self.repo.get_material(
+                            str(mid),
+                            tenant_id=tenant_id,
+                            conversation_hash=conversation_hash,
+                        )
+                        for mid in unique_proj_ids
+                    )
+                )
+                proj_materials_map = {mid: row for mid, row in zip(unique_proj_ids, fetched_rows) if row}
         rows: list[dict[str, Any]] = []
         for material_id in material_ids:
-            row = await self.repo.get_material(
-                str(material_id),
-                tenant_id=tenant_id,
-                conversation_hash=conversation_hash,
-            )
+            row = proj_materials_map.get(str(material_id))
             if not row:
                 raise ProviderRequestError("MATERIAL_NOT_FOUND", f"Material not found: {material_id}")
             rows.append(row)
@@ -573,6 +689,18 @@ class MaterialBinder:
         actual_cache_ids: list[str] = []
         missing_inline_ids: list[str] = []
 
+        inline_fb_ids = [
+            str(mid) for mid in planned_cache_ids
+            if str(mid) not in projected_by_id and str(mid) in inline_set
+        ]
+        inline_fallbacks_map: dict[str, dict[str, Any]] = {}
+        if inline_fb_ids:
+            if hasattr(self.repo, "get_material_fallbacks_map"):
+                inline_fallbacks_map = await self.repo.get_material_fallbacks_map(inline_fb_ids)
+            else:
+                fetched_fbs = await asyncio.gather(*(self.repo.get_material_fallback(mid) for mid in inline_fb_ids))
+                inline_fallbacks_map = {mid: fb for mid, fb in zip(inline_fb_ids, fetched_fbs) if fb}
+
         reuse_observation = {"reused": 0, "built": 0, "not_persisted": 0,
                              "reused_bytes": 0, "material_count": len(planned_cache_ids)}
         for material_id in planned_cache_ids:
@@ -595,7 +723,7 @@ class MaterialBinder:
                 actual_cache_ids.append(material_id)
                 continue
 
-            fallback = await self.repo.get_material_fallback(material_id)
+            fallback = inline_fallbacks_map.get(material_id)
             if not fallback:
                 missing_inline_ids.append(material_id)
                 continue
@@ -1474,6 +1602,8 @@ class MaterialBinder:
         protocol: str | None,
         transport_policy: dict[str, Any] | None,
         projected: dict[str, Any] | None = None,
+        prefetched_binding: dict[str, Any] | None = None,
+        prefetched_ready: bool = False,
     ) -> dict[str, Any]:
         from datetime import timedelta
         from app.protocol_adapters.wire_projection.responses_wire import (
@@ -1501,14 +1631,26 @@ class MaterialBinder:
             representation = "responses_inline_data"
             expected_file_id = str(fallback.get("object_id") or "")
 
-        existing = await self.repo.get_provider_binding(
-            material_id=material_id,
-            connection_id=connection_id,
-            account_scope_hash=account_scope_hash,
-            purpose="inference_input",
-            representation=representation,
-            adapter_version=RESPONSES_FALLBACK_ADAPTER_VERSION,
-        )
+        if (
+            prefetched_ready
+            and (
+                prefetched_binding is None
+                or (
+                    prefetched_binding.get("representation") == representation
+                    and prefetched_binding.get("adapter_version") == RESPONSES_FALLBACK_ADAPTER_VERSION
+                )
+            )
+        ):
+            existing = prefetched_binding
+        else:
+            existing = await self.repo.get_provider_binding(
+                material_id=material_id,
+                connection_id=connection_id,
+                account_scope_hash=account_scope_hash,
+                purpose="inference_input",
+                representation=representation,
+                adapter_version=RESPONSES_FALLBACK_ADAPTER_VERSION,
+            )
         safety_margin = max(
             300,
             int(getattr(self.fallback.settings, "historical_material_safety_seconds", 120) or 120) * 2,
@@ -1710,12 +1852,36 @@ class MaterialBinder:
             duration_ms=elapsed_ms(binding_started_ms),
         )
         if state.snapshot.get("schema_version") == "relay-request/2.4" and existing_binding_snapshot is None:
+            extract_oids = [
+                str((item.get("metadata") or {}).get("extraction_object_id"))
+                for item in state.material_bindings
+                if item.get("purpose") == "file-extract" and (item.get("metadata") or {}).get("extraction_object_id")
+            ]
+            extract_objs: dict[str, dict[str, Any]] = {}
+            if extract_oids:
+                if hasattr(self.repo, "get_objects_map"):
+                    extract_objs = await self.repo.get_objects_map(
+                        extract_oids,
+                        tenant_id=state.request_row["tenant_id"],
+                        conversation_hash=state.request_row["conversation_hash"],
+                    )
+                else:
+                    fetched_ext = await asyncio.gather(
+                        *(
+                            self.repo.get_object(
+                                oid,
+                                tenant_id=state.request_row["tenant_id"],
+                                conversation_hash=state.request_row["conversation_hash"],
+                            )
+                            for oid in dict.fromkeys(extract_oids)
+                        )
+                    )
+                    extract_objs = {oid: obj for oid, obj in zip(dict.fromkeys(extract_oids), fetched_ext) if obj}
             for item in state.material_bindings:
                 metadata = item.get("metadata") or {}
                 if item.get("purpose") == "file-extract":
                     oid = metadata.get("extraction_object_id")
-                    obj = await self.repo.get_object(str(oid), tenant_id=state.request_row["tenant_id"],
-                        conversation_hash=state.request_row["conversation_hash"]) if oid else None
+                    obj = extract_objs.get(str(oid)) if oid else None
                     if not obj or not obj.get("sha256"):
                         raise ProviderRequestError("MATERIAL_BINDING_INVALID", "Extracted text has no immutable object identity")
                     item["metadata"] = {**metadata, "extraction_sha256": obj["sha256"]}

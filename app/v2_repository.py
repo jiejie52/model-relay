@@ -3,12 +3,28 @@ from __future__ import annotations
 from typing import Any
 from uuid import UUID
 from datetime import datetime, timezone
+import asyncio
 import hashlib
 import json
 import logging
 
 from app.observability import error as log_error
 from app.repository import RelayRepository
+
+
+def _format_postgrest_in(values: list[str]) -> str:
+    """Encode non-empty identifiers into a safe PostgREST ``in.(...)`` filter."""
+    encoded: list[str] = []
+    for raw in values:
+        item = str(raw).strip()
+        if not item:
+            continue
+        if all(ch.isalnum() or ch in "-_:" for ch in item):
+            encoded.append(item)
+        else:
+            escaped = item.replace("\\", "\\\\").replace('"', '\\"')
+            encoded.append(f'"{escaped}"')
+    return f"in.({','.join(encoded)})"
 
 
 _CONTINUATION_SCHEMA_PROBES: tuple[tuple[str, str], ...] = (
@@ -1191,6 +1207,57 @@ class RelayV2Repository(RelayRepository):
         rows = await self.backend.insert("relay_objects", row)
         return rows[0]
 
+    async def _select_in_batches(
+        self,
+        table: str,
+        *,
+        key_column: str,
+        ids: list[str],
+        base_filters: dict[str, str] | None = None,
+        order: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Fetch rows for ``ids`` via URL-safe ``in.(...)`` chunks with bounded concurrency."""
+        unique_ids = [x for x in dict.fromkeys(str(i).strip() for i in ids) if x]
+        if not unique_ids:
+            return []
+        batch_size = max(10, int(getattr(self.settings, "supabase_batch_in_size", 70) or 70))
+        concurrency = max(1, int(getattr(self.settings, "supabase_batch_concurrency", 4) or 4))
+        chunks = [unique_ids[i : i + batch_size] for i in range(0, len(unique_ids), batch_size)]
+        if len(chunks) == 1:
+            filters = {**(base_filters or {}), key_column: _format_postgrest_in(chunks[0])}
+            return await self.backend.select(table, filters=filters, order=order)
+
+        sem = asyncio.Semaphore(concurrency)
+
+        async def _fetch_chunk(chunk: list[str]) -> list[dict[str, Any]]:
+            async with sem:
+                filters = {**(base_filters or {}), key_column: _format_postgrest_in(chunk)}
+                return await self.backend.select(table, filters=filters, order=order)
+
+        nested = await asyncio.gather(*(_fetch_chunk(chunk) for chunk in chunks))
+        return [row for group in nested for row in group]
+
+    async def get_objects_map(
+        self,
+        object_ids: list[str],
+        *,
+        tenant_id: str | None = None,
+        conversation_hash: str | None = None,
+    ) -> dict[str, dict[str, Any]]:
+        """Batch-fetch ``relay_objects`` rows keyed by ``id`` with ownership filters."""
+        base_filters: dict[str, str] = {}
+        if tenant_id:
+            base_filters["tenant_id"] = f"eq.{tenant_id}"
+        if conversation_hash:
+            base_filters["conversation_hash"] = f"eq.{conversation_hash}"
+        rows = await self._select_in_batches(
+            "relay_objects",
+            key_column="id",
+            ids=object_ids,
+            base_filters=base_filters,
+        )
+        return {str(row["id"]): row for row in rows if row.get("id")}
+
     async def get_object(
         self,
         object_id: str,
@@ -1244,6 +1311,27 @@ class RelayV2Repository(RelayRepository):
         rows = await self.backend.select("relay_materials", filters=filters, limit=1)
         return rows[0] if rows else None
 
+    async def get_materials_map(
+        self,
+        material_ids: list[str],
+        *,
+        tenant_id: str | None = None,
+        conversation_hash: str | None = None,
+    ) -> dict[str, dict[str, Any]]:
+        """Batch-fetch ``relay_materials`` rows keyed by ``id`` with ownership filters."""
+        base_filters: dict[str, str] = {}
+        if tenant_id:
+            base_filters["tenant_id"] = f"eq.{tenant_id}"
+        if conversation_hash:
+            base_filters["conversation_hash"] = f"eq.{conversation_hash}"
+        rows = await self._select_in_batches(
+            "relay_materials",
+            key_column="id",
+            ids=material_ids,
+            base_filters=base_filters,
+        )
+        return {str(row["id"]): row for row in rows if row.get("id")}
+
     async def get_materials(
         self,
         material_ids: list[str],
@@ -1251,16 +1339,50 @@ class RelayV2Repository(RelayRepository):
         tenant_id: str,
         conversation_hash: str,
     ) -> list[dict[str, Any]]:
-        result: list[dict[str, Any]] = []
-        for material_id in material_ids:
-            row = await self.get_material(
-                material_id,
-                tenant_id=tenant_id,
-                conversation_hash=conversation_hash,
-            )
-            if row:
-                result.append(row)
-        return result
+        by_id = await self.get_materials_map(
+            material_ids,
+            tenant_id=tenant_id,
+            conversation_hash=conversation_hash,
+        )
+        return [by_id[str(mid)] for mid in material_ids if str(mid) in by_id]
+
+    async def get_provider_bindings_map(
+        self,
+        material_ids: list[str],
+        *,
+        connection_id: str,
+        purpose: str | None = None,
+        representation: str | None = None,
+        adapter_version: str | None = None,
+        account_scope_hash: str | None = None,
+    ) -> dict[str, dict[str, Any]]:
+        """Batch-fetch latest-generation ``provider_material_bindings`` keyed by ``material_id``."""
+        base_filters: dict[str, str] = {"connection_id": f"eq.{connection_id}"}
+        if purpose is not None:
+            base_filters["purpose"] = f"eq.{purpose}"
+        if representation is not None:
+            base_filters["representation"] = f"eq.{representation}"
+        if adapter_version is not None:
+            base_filters["adapter_version"] = f"eq.{adapter_version}"
+        if account_scope_hash is not None:
+            base_filters["account_scope_hash"] = f"eq.{account_scope_hash}"
+        rows = await self._select_in_batches(
+            "provider_material_bindings",
+            key_column="material_id",
+            ids=material_ids,
+            base_filters=base_filters,
+            order="generation.desc",
+        )
+        by_id: dict[str, dict[str, Any]] = {}
+        for row in rows:
+            mid = row.get("material_id")
+            if not mid:
+                continue
+            key = str(mid)
+            existing = by_id.get(key)
+            if existing is None or int(row.get("generation") or 0) > int(existing.get("generation") or 0):
+                by_id[key] = row
+        return by_id
 
     async def get_provider_binding(
         self,
@@ -1299,6 +1421,17 @@ class RelayV2Repository(RelayRepository):
             ),
         )
         return rows[0]
+
+    async def get_material_fallbacks_map(
+        self, material_ids: list[str]
+    ) -> dict[str, dict[str, Any]]:
+        """Batch-fetch ``material_fallback_objects`` rows keyed by ``material_id``."""
+        rows = await self._select_in_batches(
+            "material_fallback_objects",
+            key_column="material_id",
+            ids=material_ids,
+        )
+        return {str(row["material_id"]): row for row in rows if row.get("material_id")}
 
     async def get_material_fallback(self, material_id: str) -> dict[str, Any] | None:
         rows = await self.backend.select(
