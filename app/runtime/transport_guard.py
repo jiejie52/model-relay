@@ -3,25 +3,139 @@
 Observability owns wire capture; the runtime owns permission to reach the
 underlying HTTP transport, after headers and request bytes have been prepared.
 """
-import httpx
 import asyncio
+import math
+import time
+from typing import Any
 
-from app.observability.http_wire_logger import provider_transport as diagnostic_transport, wire_phase
-from app.runtime.execution_guard import current_execution_guard, ensure_execution_allowed
+import httpx
+
+from app.observability.http_wire_logger import (
+    provider_transport as diagnostic_transport,
+    request_content_length,
+    wire_phase,
+)
+from app.observability.response_capture import current_response_capture
+from app.runtime.execution_guard import ExecutionLeaseLost, current_execution_guard, ensure_execution_allowed
+
 
 class FencedRequestStream(httpx.AsyncByteStream):
-    def __init__(self,inner,states):self.inner,self.states=inner,states
-    async def __aiter__(self):
-        async for chunk in self.inner:
+    """Chunked, fence-checked request body stream with total-send deadline protection."""
+
+    def __init__(
+        self,
+        inner: httpx.AsyncByteStream,
+        states: tuple[str, ...],
+        *,
+        chunk_size: int = 65536,
+        recheck_interval_seconds: float = 10.0,
+        send_body_max_seconds: float | None = None,
+        request: httpx.Request | None = None,
+        diagnostics: dict[str, Any] | None = None,
+    ) -> None:
+        self.inner = inner
+        self.states = states
+        self.chunk_size = max(1, int(chunk_size))
+        self.recheck_interval_seconds = max(0.0, float(recheck_interval_seconds))
+        self.send_body_max_seconds = (
+            float(send_body_max_seconds)
+            if send_body_max_seconds is not None and math.isfinite(send_body_max_seconds) and send_body_max_seconds > 0
+            else None
+        )
+        self.request = request
+        self.diagnostics = diagnostics
+
+    async def _check_fence(self, *, is_first: bool, last_db_check_at: float | None) -> float | None:
+        guard = current_execution_guard()
+        if guard is None:
+            return last_db_check_at
+        if guard.lost.is_set():
+            raise ExecutionLeaseLost(guard.reason)
+        now = time.monotonic()
+        if (
+            is_first
+            or last_db_check_at is None
+            or self.recheck_interval_seconds <= 0.0
+            or (now - last_db_check_at) >= self.recheck_interval_seconds
+        ):
             await ensure_execution_allowed(states=self.states)
-            yield chunk
-        await ensure_execution_allowed(states=self.states)
-    async def aclose(self):await self.inner.aclose()
+            return time.monotonic()
+        return last_db_check_at
+
+    def _iter_subchunks(self, chunk: bytes | bytearray | memoryview):
+        if len(chunk) <= self.chunk_size:
+            yield chunk if isinstance(chunk, bytes) else bytes(chunk)
+            return
+        view = memoryview(chunk)
+        for offset in range(0, len(view), self.chunk_size):
+            yield bytes(view[offset : offset + self.chunk_size])
+
+    async def __aiter__(self):
+        send_deadline = (
+            time.monotonic() + self.send_body_max_seconds
+            if self.send_body_max_seconds is not None
+            else None
+        )
+        if self.diagnostics is not None:
+            self.diagnostics["request_body_bytes_written"] = 0
+            self.diagnostics["request_body_chunks_written"] = 0
+            self.diagnostics["in_flight_chunk_bytes"] = 0
+        is_first = True
+        last_db_check_at: float | None = None
+        try:
+            async for chunk in self.inner:
+                for subchunk in self._iter_subchunks(chunk):
+                    if send_deadline is not None and time.monotonic() >= send_deadline:
+                        if self.diagnostics is not None:
+                            self.diagnostics["reason_code"] = "request_body_send_deadline_exceeded"
+                        raise httpx.WriteTimeout(
+                            f"Request body send exceeded deadline ({self.send_body_max_seconds:g}s)",
+                            request=self.request,
+                        )
+                    last_db_check_at = await self._check_fence(
+                        is_first=is_first,
+                        last_db_check_at=last_db_check_at,
+                    )
+                    is_first = False
+                    if self.diagnostics is not None:
+                        self.diagnostics["in_flight_chunk_bytes"] = len(subchunk)
+                    yield subchunk
+                    if self.diagnostics is not None:
+                        self.diagnostics["in_flight_chunk_bytes"] = 0
+                        self.diagnostics["request_body_bytes_written"] = (
+                            int(self.diagnostics.get("request_body_bytes_written") or 0) + len(subchunk)
+                        )
+                        self.diagnostics["request_body_chunks_written"] = (
+                            int(self.diagnostics.get("request_body_chunks_written") or 0) + 1
+                        )
+            await ensure_execution_allowed(states=self.states)
+        finally:
+            if self.diagnostics is not None and self.diagnostics.get("_started") is not None:
+                self.diagnostics["elapsed_ms"] = round(
+                    (time.monotonic() - self.diagnostics["_started"]) * 1000
+                )
+
+    async def aclose(self):
+        await self.inner.aclose()
 
 
 class ExecutionFencedAsyncTransport(httpx.AsyncBaseTransport):
-    def __init__(self, wrapped, connection=None):
+    def __init__(self, wrapped, connection=None, settings=None):
         self.wrapped, self.connection = wrapped, connection
+        self.settings = (
+            connection.settings
+            if connection is not None and getattr(connection, "settings", None) is not None
+            else settings
+        )
+
+    def _stream_options(self) -> tuple[int, float, float | None]:
+        raw_chunk = getattr(self.settings, "upstream_write_chunk_bytes", 65536)
+        chunk_size = max(1, int(65536 if raw_chunk is None else raw_chunk))
+        raw_recheck = getattr(self.settings, "upstream_fence_recheck_interval_seconds", 10.0)
+        recheck_interval = max(0.0, float(10.0 if raw_recheck is None else raw_recheck))
+        raw_max = getattr(self.settings, "upstream_send_body_max_seconds", 600.0)
+        send_body_max = float(raw_max) if raw_max is not None else None
+        return chunk_size, recheck_interval, send_body_max
 
     async def handle_async_request(self, request):
         if self.connection is not None:
@@ -62,8 +176,22 @@ class ExecutionFencedAsyncTransport(httpx.AsyncBaseTransport):
         states = ("dispatch_started",) if is_inference_or_continuation else ("not_sent",)
         await ensure_execution_allowed(states=states)
         guard=current_execution_guard()
+        diagnostics = current_response_capture() if wire_phase() == "inference" else None
+        if diagnostics is not None:
+            body_bytes = request_content_length(request)
+            if body_bytes is not None:
+                diagnostics.setdefault("request_body_bytes", body_bytes)
+        chunk_size, recheck_interval, send_body_max = self._stream_options()
+        request.stream = FencedRequestStream(
+            request.stream,
+            states,
+            chunk_size=chunk_size,
+            recheck_interval_seconds=recheck_interval,
+            send_body_max_seconds=send_body_max,
+            request=request,
+            diagnostics=diagnostics,
+        )
         if guard is None:return await self.wrapped.handle_async_request(request)
-        request.stream=FencedRequestStream(request.stream,states)
         sender=asyncio.create_task(self.wrapped.handle_async_request(request))
         async def watch_authority():
             from app.runtime.execution_guard import current_cache_operation
@@ -101,5 +229,5 @@ def provider_transport(settings, provider, wrapped=None, url=None, *, always=Fal
     connection = connection or current_client()
     if connection is not None and wrapped is None: wrapped = BorrowedTransport(connection.pool)
     transport = diagnostic_transport(settings, provider, wrapped, url, always=True)
-    transport.wrapped = ExecutionFencedAsyncTransport(transport.wrapped, connection)
+    transport.wrapped = ExecutionFencedAsyncTransport(transport.wrapped, connection, settings=settings)
     return transport

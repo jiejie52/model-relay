@@ -63,6 +63,18 @@ def wire_phase() -> str | None:
     return (_current.get() or {}).get("phase")
 
 
+def request_content_length(request: httpx.Request) -> int | None:
+    """Return non-negative Content-Length from request headers when present."""
+    raw = request.headers.get("content-length")
+    if raw is None:
+        return None
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return None
+    return value if value >= 0 else None
+
+
 def _model_patterns(settings: Any) -> tuple[str, ...]:
     raw = str(getattr(settings, "relay_http_wire_log_providers", "") or "")
     return tuple(item.strip().casefold() for item in raw.split(",") if item.strip())
@@ -149,8 +161,17 @@ class WireLoggingAsyncTransport(httpx.AsyncBaseTransport):
             trace = {"observed": False, "tcp_connect_started": False, "tls_handshake_started": False,
                      "tcp_connect_completed": False, "tls_handshake_completed": False}
             if diagnostics is not None:
-                diagnostics.update(phase="waiting_response_headers", response_headers_received=False,
-                                   bytes_received=0, body_complete=False)
+                request_body_bytes = request_content_length(request)
+                diagnostics.update(
+                    phase="transport_prepare",
+                    response_headers_received=False,
+                    bytes_received=0,
+                    body_complete=False,
+                    request_body_bytes_written=0,
+                    request_body_chunks_written=0,
+                    in_flight_chunk_bytes=0,
+                    **({"request_body_bytes": request_body_bytes} if request_body_bytes is not None else {}),
+                )
             previous_trace = request.extensions.get("trace")
 
             async def trace_connection(name, info):
@@ -163,6 +184,8 @@ class WireLoggingAsyncTransport(httpx.AsyncBaseTransport):
                     trace["tcp_connect_completed"] = True
                 elif name == "connection.start_tls.complete":
                     trace["tls_handshake_completed"] = True
+                elif name.endswith(".failed"):
+                    trace.setdefault("failed_transport_event", name)
                 trace["last_transport_event"] = name
                 if diagnostics is not None:
                     diagnostics.update(trace)

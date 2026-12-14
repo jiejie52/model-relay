@@ -35,6 +35,24 @@ from app.runtime.contracts import ActualExecutionFact
 from app.runtime.condition_verifier import route_revision
 from app.runtime.execution_guard import ensure_execution_allowed
 
+
+def _transport_failure_diagnostics(diagnostics: dict[str, Any]) -> dict[str, Any]:
+    """Extract transport progress and connection stage fields for failure logs."""
+    return {
+        "transport_phase": diagnostics.get("phase"),
+        "reason_code": diagnostics.get("reason_code"),
+        "request_body_bytes": diagnostics.get("request_body_bytes"),
+        "request_body_bytes_written": diagnostics.get("request_body_bytes_written"),
+        "request_body_chunks_written": diagnostics.get("request_body_chunks_written"),
+        "in_flight_chunk_bytes": diagnostics.get("in_flight_chunk_bytes"),
+        "response_headers_received": diagnostics.get("response_headers_received"),
+        "tcp_connect_completed": diagnostics.get("tcp_connect_completed"),
+        "tls_handshake_completed": diagnostics.get("tls_handshake_completed"),
+        "failed_transport_event": diagnostics.get("failed_transport_event"),
+        "last_transport_event": diagnostics.get("last_transport_event"),
+    }
+
+
 class ControlledInvoker:
     def __init__(self, repo, providers, artifacts, cache, settings):
         self.repo, self.providers, self.artifacts, self.cache, self.settings = repo, providers, artifacts, cache, settings
@@ -124,11 +142,13 @@ class ControlledInvoker:
                 )
         except asyncio.CancelledError as exc:
             attach_response_evidence(exc, diagnostics)
+            transport_diag = _transport_failure_diagnostics(diagnostics)
+            transport_diag["response_headers_received"] = diagnostics.get("response_headers_received", False)
             log_warning(logger, "provider_call_cancelled", request_id=state.request_id,
                         session_id=state.session_id, phase=diagnostics.get("phase"),
-                        response_headers_received=diagnostics.get("response_headers_received", False),
                         bytes_received=diagnostics.get("bytes_received", 0),
-                        upstream_http_status=diagnostics.get("http_status"))
+                        upstream_http_status=diagnostics.get("http_status"),
+                        **transport_diag)
             raise
         except Exception as exc:
             attach_response_evidence(exc, diagnostics)
@@ -182,6 +202,7 @@ class ControlledInvoker:
                 exception_type=type(exc).__name__,
                 stream_interrupted=getattr(exc, "stream_interrupted", False),
                 bytes_received=getattr(exc, "bytes_received", None),
+                **_transport_failure_diagnostics(diagnostics),
                 **failed_cache_observation,
             )
             raise

@@ -7,7 +7,7 @@ from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
-RELAY_VERSION = "10.16.0"
+RELAY_VERSION = "10.16.1"
 BUILD_GIT_SHA = os.getenv("BUILD_GIT_SHA", "unknown")
 
 
@@ -162,6 +162,9 @@ class Settings(BaseSettings):
     upstream_connect_timeout_seconds: float = 30.0
     upstream_write_timeout_seconds: float = 120.0
     upstream_pool_timeout_seconds: float = 30.0
+    upstream_write_chunk_bytes: int = Field(65536, ge=4096, le=4 * 1024 * 1024)
+    upstream_send_body_max_seconds: float = Field(600.0, gt=0, le=3600.0)
+    upstream_fence_recheck_interval_seconds: float = Field(10.0, ge=0.0, le=120.0)
 
     supabase_timeout_seconds: float = 60.0
     supabase_storage_put_max_attempts: int = Field(3, ge=1, le=5)
