@@ -5,6 +5,7 @@ native context continuation, previous_interaction_id support, and incremental de
 """
 from __future__ import annotations
 
+import copy
 import json
 from typing import Any
 
@@ -19,7 +20,7 @@ from app.protocol_adapters.v2_base import SealedDispatchBundle, StandardizedProv
 from app.protocol_adapters.wire_projection.gemini_interactions_wire import (
     interactions_user_echo_digest, project_gemini_interactions_payload, validate_interactions_user_echo,
 )
-from app.protocol_adapters.wire_projection.http_wire import decode_entity, observed_response_facts, read_raw_response
+from app.protocol_adapters.wire_projection.http_wire import decode_entity, observed_response_facts, post_json_and_read_raw
 from app.runtime.transport_guard import provider_transport
 
 
@@ -49,6 +50,16 @@ class GeminiInteractionsAdapter:
             if stable_hash(payload) != physical["payload_hash"]:
                 raise ProviderRequestError("WIRE_HISTORY_DIGEST_MISMATCH", "Interactions payload differs from its sealed projection")
 
+        prev_interaction_id = payload.get("previous_interaction_id")
+        interaction_stored = payload.get("store") is True
+        evidence_payload = (
+            {"response_format": copy.deepcopy(payload["response_format"])}
+            if isinstance(payload.get("response_format"), dict)
+            else {}
+        )
+        payload_box = [payload]
+        del payload
+
         url = self.connection.api_url("interactions")
         headers = {
             **self.connection.headers(),
@@ -75,20 +86,20 @@ class GeminiInteractionsAdapter:
                 connection=self.connection,
             ),
         ) as client:
-            async with client.stream("POST", url, headers=headers, json=payload) as response:
-                raw = await read_raw_response(
-                    response,
-                    log_context={
-                        "request_id": context.request_id,
-                        "session_id": context.session_id,
-                        "provider": "gemini",
-                        "connection_id": context.snapshot.get("connection_id"),
-                        "model": context.snapshot.get("model"),
-                        "protocol": "gemini_interactions",
-                    },
-                )
-                status = response.status_code
-                response_headers = dict(response.headers)
+            status, response_headers, raw = await post_json_and_read_raw(
+                client,
+                url,
+                headers=headers,
+                payload_box=payload_box,
+                log_context={
+                    "request_id": context.request_id,
+                    "session_id": context.session_id,
+                    "provider": "gemini",
+                    "connection_id": context.snapshot.get("connection_id"),
+                    "model": context.snapshot.get("model"),
+                    "protocol": "gemini_interactions",
+                },
+            )
 
         if not 200 <= status < 300:
             raise ProviderHTTPError(
@@ -158,7 +169,6 @@ class GeminiInteractionsAdapter:
             "raw": usage_meta,
         }
 
-        prev_interaction_id = payload.get("previous_interaction_id")
         transport_history: dict[str, Any] = {
             "kind": "gemini_interactions",
             "interaction_id": response_id,
@@ -174,7 +184,7 @@ class GeminiInteractionsAdapter:
 
         observed = {
             "protocol": "gemini_interactions",
-            "interaction_stored": payload.get("store") is True,
+            "interaction_stored": interaction_stored,
             "interaction_id": response_id,
             "upstream_handle": response_id,
             "continuation_handle": response_id,
@@ -191,7 +201,7 @@ class GeminiInteractionsAdapter:
             channel_id=context.snapshot.get("channel_id"), protocol="gemini_interactions",
             evidence_headers=(((context.snapshot.get("protocol_profile") or {}).get("metadata") or {}).get("response_evidence_headers")),
         ))
-        observed = native_response_facts(data, payload, context, self.connection, observed)
+        observed = native_response_facts(data, evidence_payload, context, self.connection, observed)
         return StandardizedProviderResult(
             raw_bytes=raw,
             raw_json=data,

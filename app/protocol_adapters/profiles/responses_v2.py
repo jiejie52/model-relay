@@ -161,6 +161,7 @@ class ResponsesV2Adapter:
             snapshot["continuation_active"] = True
 
         if snapshot.get("upstream_model"): snapshot["model"] = snapshot["upstream_model"]
+        snapshot["_relay_retain_evidence_payload_only"] = True
         result = await self.legacy.execute(
             snapshot,
             session=context.session,

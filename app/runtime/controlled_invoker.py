@@ -10,6 +10,11 @@ import math
 from typing import Any
 
 from app.immutable import thaw_json
+from app.materials.resolver import (
+    arm_current_prefetched_read_budget,
+    clear_current_prefetched_bytes,
+    current_material_io_cache,
+)
 from app.observability.http_wire_logger import wire_context, wire_logging_enabled_for_context
 from app.observability.response_capture import (
     current_response_capture, response_capture_scope, response_diagnostics, attach_response_evidence,
@@ -51,6 +56,37 @@ def _transport_failure_diagnostics(diagnostics: dict[str, Any]) -> dict[str, Any
         "failed_transport_event": diagnostics.get("failed_transport_event"),
         "last_transport_event": diagnostics.get("last_transport_event"),
     }
+
+
+def _expected_dispatch_object_reads(state) -> dict[str, int]:
+    """Count sealed object reads expected once adapter execution begins."""
+    cache = current_material_io_cache()
+    if cache is None or not cache.bytes_by_object_id:
+        return {}
+    by_id = {str(b.get("material_id")): b for b in state.sealed_bundle.material_bindings}
+    counts: dict[str, int] = {}
+    for material_id in state.sealed_bundle.material_ids:
+        mid = str(material_id)
+        binding = by_id.get(mid) or {}
+        meta = binding.get("metadata") if isinstance(binding.get("metadata"), dict) else {}
+        proj_oid = binding.get("projection_object_id")
+        ext_oid = meta.get("extraction_object_id")
+        raw_oid = (
+            binding.get("object_id")
+            or (cache.materials_by_id.get(mid) or {}).get("object_id")
+            or (cache.fallbacks_by_id.get(mid) or {}).get("object_id")
+        )
+        if proj_oid:
+            oid = str(proj_oid)
+        elif binding.get("purpose") == "file-extract" and ext_oid:
+            oid = str(ext_oid)
+        elif raw_oid:
+            oid = str(raw_oid)
+        else:
+            continue
+        if oid in cache.bytes_by_object_id:
+            counts[oid] = counts.get(oid, 0) + 1
+    return counts
 
 
 class ControlledInvoker:
@@ -136,10 +172,14 @@ class ControlledInvoker:
         diagnostics["_recorder"] = archive_response
         try:
             state.wire["phase"] = "inference"
+            arm_current_prefetched_read_budget(_expected_dispatch_object_reads(state))
             with response_capture_scope(diagnostics), wire_context(state.wire):
-                result = await adapter.execute(
-                    state.sealed_bundle
-                )
+                try:
+                    result = await adapter.execute(
+                        state.sealed_bundle
+                    )
+                finally:
+                    clear_current_prefetched_bytes()
         except asyncio.CancelledError as exc:
             attach_response_evidence(exc, diagnostics)
             transport_diag = _transport_failure_diagnostics(diagnostics)

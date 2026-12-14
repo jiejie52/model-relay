@@ -7,6 +7,8 @@ import zlib
 from typing import Any
 from urllib.parse import urlsplit
 
+import httpx
+
 from app.observability import error as log_error
 from app.observability.response_capture import capture_response, attach_response_evidence
 
@@ -69,6 +71,60 @@ async def read_raw_response(response, *, log_context: dict[str, Any] | None = No
     raw = b"".join(chunks)
     await capture_response(response, raw, complete=True)
     return raw
+
+
+async def post_json_and_read_raw(
+    client: Any,
+    url: str,
+    *,
+    headers: dict[str, str],
+    payload_box: list[dict[str, Any]],
+    log_context: dict[str, Any] | None = None,
+) -> tuple[int, dict[str, Any], bytes]:
+    """Send a JSON POST payload without holding duplicate body copies across layers."""
+    from app.core.context_codec import encode_json_buffer
+    from app.observability.http_wire_logger import WireLoggingAsyncTransport
+
+    transport = getattr(client, "_transport", None)
+    request = None
+    if isinstance(transport, WireLoggingAsyncTransport):
+        request = client.build_request(
+            "POST",
+            url,
+            headers=headers,
+            content=b"",
+            extensions={"_relay_native_payload_box": payload_box},
+        )
+    elif isinstance(transport, httpx.AsyncBaseTransport):
+        payload = payload_box.pop()
+        wire_buf = encode_json_buffer(payload, sort_keys=False)
+        payload = None
+        body = bytes(wire_buf)
+        del wire_buf
+        request = client.build_request("POST", url, headers=headers, content=body)
+        del body
+
+    if request is not None:
+        response = await client.send(request=request, stream=True)
+        request = None
+        try:
+            raw = await read_raw_response(response, log_context=log_context)
+            return response.status_code, dict(getattr(response, "headers", {}) or {}), raw
+        finally:
+            await response.aclose()
+
+    payload = payload_box.pop()
+
+    if hasattr(client, "stream"):
+        async with client.stream("POST", url, headers=headers, json=payload) as response:
+            payload = None
+            raw = await read_raw_response(response, log_context=log_context)
+            return response.status_code, dict(getattr(response, "headers", {}) or {}), raw
+
+    response = await client.post(url, headers=headers, json=payload)
+    payload = None
+    raw = await response.aread()
+    return response.status_code, dict(getattr(response, "headers", {}) or {}), raw
 
 
 def decode_entity(raw: bytes, content_encoding: str | None) -> bytes:

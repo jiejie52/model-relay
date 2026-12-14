@@ -7,7 +7,7 @@ from typing import Any
 import httpx
 
 from app.protocol_adapters.base import ProviderHTTPError, ProviderRequestError
-from app.protocol_adapters.wire_projection.http_wire import decode_entity, observed_response_facts, read_raw_response
+from app.protocol_adapters.wire_projection.http_wire import decode_entity, observed_response_facts, post_json_and_read_raw
 from app.protocol_adapters.v2_base import SealedDispatchBundle, StandardizedProviderResult
 from app.observability.http_wire_logger import normalization_active
 from app.runtime.transport_guard import provider_transport
@@ -81,8 +81,7 @@ class ClaudeMessagesV2Adapter:
         self.connection_id = connection_id
         self.channel_id = channel_id
 
-    async def execute(self, context: SealedDispatchBundle) -> StandardizedProviderResult:
-        context.verify_integrity()
+    async def _build_payload(self, context: SealedDispatchBundle) -> tuple[dict[str, Any], dict[str, Any]]:
         messages: list[dict[str, Any]] = []
         if (context.session.get("context_policy") == "conversation"
                 and context.snapshot.get("history_mode", context.session.get("history_mode", "cumulative")) != "ephemeral_turn"):
@@ -115,6 +114,13 @@ class ClaudeMessagesV2Adapter:
             payload["system"] = str(instructions)
         self._apply_thinking_and_output(payload, context.snapshot)
         self._apply_cache_binding(payload, context.cache_execution_binding or {})
+        return payload, user_message
+
+    async def execute(self, context: SealedDispatchBundle) -> StandardizedProviderResult:
+        context.verify_integrity()
+        payload, user_message = await self._build_payload(context)
+        payload_box = [payload]
+        del payload
 
         url = f"{self.base_url}/v1/messages"
         headers = {
@@ -131,19 +137,19 @@ class ClaudeMessagesV2Adapter:
             pool=self.settings.upstream_pool_timeout_seconds,
         )
         async with httpx.AsyncClient(timeout=timeout, verify=True, transport=provider_transport(self.settings, "claude", url=url)) as client:
-            async with client.stream("POST", url, headers=headers, json=payload) as response:
-                raw = await read_raw_response(
-                    response,
-                    log_context={
-                        "request_id": context.request_id,
-                        "session_id": context.session_id,
-                        "provider": context.snapshot.get("provider"),
-                        "connection_id": self.connection_id,
-                        "model": context.snapshot.get("model"),
-                    },
-                )
-                status = response.status_code
-                response_headers = dict(response.headers)
+            status, response_headers, raw = await post_json_and_read_raw(
+                client,
+                url,
+                headers=headers,
+                payload_box=payload_box,
+                log_context={
+                    "request_id": context.request_id,
+                    "session_id": context.session_id,
+                    "provider": context.snapshot.get("provider"),
+                    "connection_id": self.connection_id,
+                    "model": context.snapshot.get("model"),
+                },
+            )
 
         if not 200 <= status < 300:
             raise ProviderHTTPError(

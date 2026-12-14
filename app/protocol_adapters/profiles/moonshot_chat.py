@@ -6,7 +6,7 @@ from typing import Any
 import httpx
 
 from app.protocol_adapters.base import ProviderHTTPError, ProviderRequestError
-from app.protocol_adapters.wire_projection.http_wire import read_raw_response, decode_entity
+from app.protocol_adapters.wire_projection.http_wire import decode_entity, observed_response_facts, post_json_and_read_raw
 from app.protocol_adapters.v2_base import SealedDispatchBundle, StandardizedProviderResult
 from app.observability.http_wire_logger import normalization_active
 from app.runtime.transport_guard import provider_transport
@@ -44,14 +44,7 @@ class MoonshotChatAdapter:
         self.materials = materials
         self.repo = repo
 
-    async def execute(self, context: SealedDispatchBundle) -> StandardizedProviderResult:
-        context.verify_integrity()
-        if not self.connection.secret:
-            raise ProviderRequestError(
-                "CONNECTION_NOT_CONFIGURED",
-                "moonshot_official is enabled but MOONSHOT_API_KEY is not configured",
-            )
-
+    async def _build_payload(self, context: SealedDispatchBundle) -> tuple[dict[str, Any], dict[str, Any]]:
         messages: list[dict[str, Any]] = []
         request_policy = (
             context.snapshot.get("request_context_policy")
@@ -105,6 +98,19 @@ class MoonshotChatAdapter:
                         "strict": bool(spec.strict),
                     },
                 }
+        return payload, user_message
+
+    async def execute(self, context: SealedDispatchBundle) -> StandardizedProviderResult:
+        context.verify_integrity()
+        if not self.connection.secret:
+            raise ProviderRequestError(
+                "CONNECTION_NOT_CONFIGURED",
+                "moonshot_official is enabled but MOONSHOT_API_KEY is not configured",
+            )
+
+        payload, user_message = await self._build_payload(context)
+        payload_box = [payload]
+        del payload
 
         url = self.connection.api_url("chat/completions")
         timeout = httpx.Timeout(
@@ -115,10 +121,13 @@ class MoonshotChatAdapter:
         )
         headers = self._headers()
         async with httpx.AsyncClient(timeout=timeout, verify=True, transport=provider_transport(self.settings, "moonshot", url=url, connection=self.connection)) as client:
-            async with client.stream("POST", url, headers=headers, json=payload) as response:
-                raw = await read_raw_response(response, log_context={"request_id": context.request_id, "session_id": context.session_id, "provider": "kimi", "connection_id": context.snapshot.get("connection_id"), "model": context.snapshot.get("model")})
-                response_status = response.status_code
-                response_headers = dict(response.headers)
+            response_status, response_headers, raw = await post_json_and_read_raw(
+                client,
+                url,
+                headers=headers,
+                payload_box=payload_box,
+                log_context={"request_id": context.request_id, "session_id": context.session_id, "provider": "kimi", "connection_id": context.snapshot.get("connection_id"), "model": context.snapshot.get("model")},
+            )
 
         if not 200 <= response_status < 300:
             raise ProviderHTTPError(

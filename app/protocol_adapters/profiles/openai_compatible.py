@@ -8,7 +8,7 @@ from app.runtime.transport_guard import provider_transport
 from app.config import Settings
 from app.core.idempotency import CANONICAL_REQUEST_VERSIONS, V3_FENCED_REQUEST_VERSIONS
 from app.protocol_adapters.base import ProviderHTTPError, ProviderRequestError, ProviderResult
-from app.protocol_adapters.wire_projection.http_wire import read_raw_response, decode_entity
+from app.protocol_adapters.wire_projection.http_wire import decode_entity, post_json_and_read_raw
 from app.canonical_schema import StructuredOutputError
 from app.protocol_adapters.wire_projection.schema_projector import apply_openai_responses_structured_output
 
@@ -158,6 +158,15 @@ class OpenAICompatibleResponsesProvider:
     ) -> ProviderResult:
         payload = self.project_payload(request_snapshot, session=session,
                                        material_prefix=material_prefix, history=history)
+        evidence_only = bool(request_snapshot.get("_relay_retain_evidence_payload_only"))
+        retained_payload = (
+            {key: payload[key] for key in ("model", "store", "tools", "text") if key in payload}
+            if evidence_only
+            else payload
+        )
+        payload_box = [payload]
+        del payload
+
         base_url = (
             ((request_snapshot.get("upstream") or {}).get("base_url"))
             or self.base_url
@@ -188,16 +197,13 @@ class OpenAICompatibleResponsesProvider:
         }
 
         async with httpx.AsyncClient(timeout=timeout, verify=True, transport=provider_transport(self.settings, "responses", url=url)) as client:
-            if hasattr(client, "stream"):
-                async with client.stream("POST", url, headers=headers, json=payload) as response:
-                    raw = await read_raw_response(response, log_context=request_snapshot.get("_relay_log_context"))
-                    response_status = response.status_code
-                    response_headers = dict(getattr(response, "headers", {}) or {})
-            else:  # test doubles / older compatible clients
-                response = await client.post(url, headers=headers, json=payload)
-                raw = await response.aread()
-                response_status = response.status_code
-                response_headers = dict(getattr(response, "headers", {}) or {})
+            response_status, response_headers, raw = await post_json_and_read_raw(
+                client,
+                url,
+                headers=headers,
+                payload_box=payload_box,
+                log_context=request_snapshot.get("_relay_log_context"),
+            )
 
         if response_status < 200 or response_status >= 300:
             raise ProviderHTTPError(
@@ -231,11 +237,11 @@ class OpenAICompatibleResponsesProvider:
             responses_output_types,
         )
 
-        request_tools = extract_responses_request_tools(request_snapshot, payload=payload)
+        request_tools = extract_responses_request_tools(request_snapshot, payload=retained_payload)
         outcome = observe_responses_outcome(data, request_tools=request_tools)
         strict_completion = (
             request_snapshot.get("response_completion_contract") is not None
-            or bool(payload.get("store"))
+            or bool(retained_payload.get("store"))
         )
         legacy_missing_status = (
             isinstance(data, dict) and ("status" not in data or data["status"] is None)
@@ -287,7 +293,7 @@ class OpenAICompatibleResponsesProvider:
             http_status=response_status,
             provider_request_id=(response_headers.get("x-request-id") or response_headers.get("request-id")),
             response_headers=response_headers,
-            request_payload=payload,
+            request_payload=retained_payload,
         )
 
 

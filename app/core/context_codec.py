@@ -6,6 +6,26 @@ from typing import Any
 
 from app.core.idempotency import canonical_json_bytes
 
+_CANONICAL_ENCODER = json.JSONEncoder(ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+_PLAIN_ENCODER = json.JSONEncoder(ensure_ascii=False, sort_keys=False, separators=(",", ":"))
+
+
+def encode_json_buffer(value: Any, *, sort_keys: bool = True) -> bytearray:
+    """Encode JSON incrementally into a mutable UTF-8 bytearray without creating a huge intermediate str."""
+    encoder = _CANONICAL_ENCODER if sort_keys else _PLAIN_ENCODER
+    buf = bytearray()
+    for piece in encoder.iterencode(value):
+        buf.extend(piece.encode("utf-8"))
+    return buf
+
+
+def encode_json_utf8(value: Any, *, sort_keys: bool = True) -> bytes:
+    """Encode JSON incrementally to UTF-8 bytes without creating a huge intermediate str."""
+    buf = encode_json_buffer(value, sort_keys=sort_keys)
+    out = bytes(buf)
+    del buf
+    return out
+
 
 def canonical_structure(value: Any) -> Any:
     if isinstance(value, dict):
@@ -94,14 +114,31 @@ def normalize_native_payload(payload: dict[str, Any], *, unordered_tools: bool =
     return result
 
 
+def serialize_wire_buffer(payload: dict[str, Any], *, system_instruction_first: bool = True) -> bytearray:
+    """Serialize the native JSON into a UTF-8 bytearray without touching any literal."""
+    buf = bytearray()
+    if system_instruction_first and "systemInstruction" in payload:
+        buf.extend(b'{"systemInstruction":')
+        for piece in _CANONICAL_ENCODER.iterencode(payload["systemInstruction"]):
+            buf.extend(piece.encode("utf-8"))
+        for key in sorted(payload):
+            if key == "systemInstruction":
+                continue
+            buf.append(0x2C)
+            buf.extend(_PLAIN_ENCODER.encode(key).encode("utf-8"))
+            buf.append(0x3A)
+            for piece in _CANONICAL_ENCODER.iterencode(payload[key]):
+                buf.extend(piece.encode("utf-8"))
+        buf.append(0x7D)
+        return buf
+    for piece in _CANONICAL_ENCODER.iterencode(payload):
+        buf.extend(piece.encode("utf-8"))
+    return buf
+
+
 def serialize_wire(payload: dict[str, Any], *, system_instruction_first: bool = True) -> bytes:
     """Serialize the native JSON without touching any model-visible literal."""
-    canonical = canonical_structure(payload)
-    if system_instruction_first and "systemInstruction" in canonical:
-        canonical = {"systemInstruction": canonical["systemInstruction"],
-                     **{key: value for key, value in canonical.items() if key != "systemInstruction"}}
-        return json.dumps(canonical, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    return canonical_json_bytes(canonical)
+    return bytes(serialize_wire_buffer(payload, system_instruction_first=system_instruction_first))
 
 
 def validate_interactions_steps(steps: Any, *, required_signatures=()) -> None:

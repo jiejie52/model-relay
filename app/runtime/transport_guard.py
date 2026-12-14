@@ -164,9 +164,15 @@ class ExecutionFencedAsyncTransport(httpx.AsyncBaseTransport):
             )
             if self.connection.spec.metadata.get("zero_data_retention") is True or not decision["allow_store"]:
                 payload = json.loads(request.content)
-                if (payload.get("store") is not False or payload.get("previous_response_id")
-                        or payload.get("previous_interaction_id") or payload.get("conversation")
-                        or payload.get("background")):
+                forbidden = (
+                    payload.get("store") is not False
+                    or payload.get("previous_response_id")
+                    or payload.get("previous_interaction_id")
+                    or payload.get("conversation")
+                    or payload.get("background")
+                )
+                del payload
+                if forbidden:
                     raise ProviderRequestError("CONTINUATION_STORAGE_NOT_AUTHORIZED",
                                                "Upstream retention gate denied the outgoing inference")
         is_inference_or_continuation = (

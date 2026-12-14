@@ -18,7 +18,8 @@ from typing import Any
 import httpx
 
 from app.core.cache_fingerprint import compute_lcp_diff, physical_chain
-from app.core.context_codec import normalize_native_payload, serialize_wire
+from app.core.context_codec import encode_json_buffer, normalize_native_payload, serialize_wire_buffer
+from app.materials.resolver import clear_current_prefetched_bytes
 from app.observability import info as log_info, warning as log_warning
 from app.observability.response_capture import (current_response_capture, attach_response_evidence, safe_response_headers)
 
@@ -119,40 +120,41 @@ class WireLoggingAsyncTransport(httpx.AsyncBaseTransport):
             if ctx.get("secondary_affinity_header"):
                 request.headers[ctx["secondary_affinity_header"]] = affinity
 
+        if ctx.get("phase") == "inference":
+            clear_current_prefetched_bytes()
+
         enabled = wire_logging_enabled_for_context(self.settings, ctx)
         body = None
-        if ctx.get("normalize") and "application/json" in request.headers.get("content-type", ""):
+        payload_box = request.extensions.pop("_relay_native_payload_box", None)
+        if isinstance(payload_box, list) and payload_box and isinstance(payload_box[-1], dict):
+            method, url, headers, extensions = request.method, request.url, request.headers, request.extensions
+            request = None
+            body = self._encode_payload(payload_box, ctx, normalize=bool(ctx.get("normalize")))
+            headers.pop("transfer-encoding", None)
+            headers["content-length"] = str(len(body))
+            request = httpx.Request(method, url, headers=headers, content=body, extensions=extensions)
+        elif ctx.get("normalize") and "application/json" in request.headers.get("content-type", ""):
             body = await request.aread()
             try:
-                payload = json.loads(body)
+                parsed = json.loads(body)
             except (ValueError, UnicodeError):
-                payload = None
-            if isinstance(payload, dict):
-                payload = normalize_native_payload(payload, unordered_tools=ctx.get("unordered_tools") is True,
-                                                   response_schemas=int(ctx.get("fingerprint_version") or 1) >= 2)
-                # Native Gemini requires its system field to lead the top level.
-                # Nested objects and every other top-level field remain canonical.
-                body = serialize_wire(payload, system_instruction_first=True)
-                request.headers.pop("transfer-encoding", None)
-                request.headers["content-length"] = str(len(body))
-                request = httpx.Request(request.method, request.url, headers=request.headers,
-                                        content=body, extensions=request.extensions)
-                if ctx.get("phase") == "inference":
-                    chain = physical_chain(payload, scope=ctx["scope"],
-                                           version=int(ctx.get("fingerprint_version") or 1),
-                                           material_identities=ctx.get("material_identities"))
-                    ctx["physical_chain"] = chain
-                    ctx["prefix_diff"] = compute_lcp_diff(ctx.get("previous_chain") or [], chain)
-                    ctx["payload_sha256"] = hashlib.sha256(body).hexdigest()
-                    if (int(ctx.get("fingerprint_version") or 1) < 2 and ctx.get("previous_semantic_fingerprint") and
-                            ctx["previous_semantic_fingerprint"] == ctx.get("semantic_fingerprint") and
-                            ctx["prefix_diff"]["first_divergence_index"] is not None):
-                        ctx["prefix_diff"]["divergence_reason"] = "wire_projection_changed"
+                parsed = None
+            if isinstance(parsed, dict):
+                method, url, headers, extensions = request.method, request.url, request.headers, request.extensions
+                body = None
+                request = None
+                fallback_box = [parsed]
+                del parsed
+                body = self._encode_payload(fallback_box, ctx, normalize=True)
+                headers.pop("transfer-encoding", None)
+                headers["content-length"] = str(len(body))
+                request = httpx.Request(method, url, headers=headers, content=body, extensions=extensions)
         if enabled:
             # Provider JSON requests are replayable byte streams. Avoid consuming streaming file uploads.
             if body is None and isinstance(request.stream, httpx.ByteStream):
                 body = await request.aread()
             self._emit("outbound", request, request.headers, body, ctx)
+        body = None
         diagnostics = current_response_capture() if ctx.get("phase") == "inference" else None
         trace = None
         if enabled or diagnostics is not None:
@@ -295,6 +297,49 @@ class WireLoggingAsyncTransport(httpx.AsyncBaseTransport):
                      phase=ctx.get("phase"), **(ctx.get("prefix_diff") or {}), **facts)
         except Exception as exc:
             log_warning(logger, "provider_http_wire_logging_failed", error_type=type(exc).__name__)
+
+    @staticmethod
+    def _encode_payload(payload_box: list[dict[str, Any]], ctx: dict[str, Any], *, normalize: bool) -> bytes:
+        """Stagger fingerprint calculation and UTF-8 wire serialization to avoid peak duplication."""
+        payload = payload_box.pop()
+        if not normalize:
+            wire_buf = encode_json_buffer(payload, sort_keys=False)
+            payload = None
+            body = bytes(wire_buf)
+            del wire_buf
+            return body
+        normalized = normalize_native_payload(
+            payload,
+            unordered_tools=ctx.get("unordered_tools") is True,
+            response_schemas=int(ctx.get("fingerprint_version") or 1) >= 2,
+        )
+        payload = None
+        if ctx.get("phase") == "inference":
+            chain = physical_chain(
+                normalized,
+                scope=ctx["scope"],
+                version=int(ctx.get("fingerprint_version") or 1),
+                material_identities=ctx.get("material_identities"),
+            )
+            ctx["physical_chain"] = chain
+            ctx["prefix_diff"] = compute_lcp_diff(ctx.get("previous_chain") or [], chain)
+            del chain
+        # Native Gemini requires its system field to lead the top level.
+        # Nested objects and every other top-level field remain canonical.
+        wire_buf = serialize_wire_buffer(normalized, system_instruction_first=True)
+        normalized = None
+        if ctx.get("phase") == "inference":
+            ctx["payload_sha256"] = hashlib.sha256(wire_buf).hexdigest()
+            if (
+                int(ctx.get("fingerprint_version") or 1) < 2
+                and ctx.get("previous_semantic_fingerprint")
+                and ctx["previous_semantic_fingerprint"] == ctx.get("semantic_fingerprint")
+                and ctx["prefix_diff"]["first_divergence_index"] is not None
+            ):
+                ctx["prefix_diff"]["divergence_reason"] = "wire_projection_changed"
+        body = bytes(wire_buf)
+        del wire_buf
+        return body
 
     async def aclose(self) -> None:
         await self.wrapped.aclose()

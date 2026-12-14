@@ -6,7 +6,7 @@ import json
 from typing import Any
 
 from app.core.idempotency import stable_hash
-from app.core.context_codec import canonical_structure, serialize_wire
+from app.core.context_codec import encode_json_utf8, serialize_wire
 
 
 def estimated_tokens(value: Any) -> int:
@@ -65,16 +65,33 @@ def _legacy_lcp_diff(previous: list[dict[str, Any]], current: list[dict[str, Any
     }
 
 
+def _ordered_wire_view(value: Any, *, root: bool = False) -> Any:
+    """Build a key-ordered view that shares leaf string references without JSON roundtrips."""
+    if isinstance(value, dict):
+        if not all(isinstance(key, str) for key in value):
+            raise TypeError("Non-string JSON dictionary key requires full wire roundtrip")
+        keys = sorted(value)
+        if root and "systemInstruction" in value:
+            keys = ["systemInstruction"] + [key for key in keys if key != "systemInstruction"]
+        return {key: _ordered_wire_view(value[key], root=False) for key in keys}
+    if isinstance(value, (list, tuple)):
+        return [_ordered_wire_view(item, root=False) for item in value]
+    return value
+
+
 def _wire_fragments(payload: dict[str, Any]):
     """Partition the *same* canonical JSON bytes, including every delimiter.
 
     Split only ordered messages/parts, not arbitrary schema arrays. Closing
     punctuation is separate so appending a turn retains all earlier blocks.
     """
-    ordered = json.loads(serialize_wire(payload))
+    try:
+        ordered = _ordered_wire_view(payload, root=True)
+    except TypeError:
+        ordered = json.loads(serialize_wire(payload))
 
     def encoded(value):
-        return json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        return encode_json_utf8(value, sort_keys=False)
 
     def walk(value, path, split=False):
         if isinstance(value, dict) and split:
@@ -110,9 +127,11 @@ def physical_chain(payload: dict[str, Any], *, scope: str, version: int = 1,
     offset = 0
     for kind, path, raw, value in _wire_fragments(payload):
         local = hashlib.sha256(raw).hexdigest()
-        semantic = stable_hash(value) if kind != "wire_structure" else local
+        # _wire_fragments recursively sorts dictionary keys, so encoded JSON
+        # bytes for each content fragment match canonical_json_bytes verbatim.
+        semantic = local
         source_ref = None
-        material = identities.get(stable_hash(value)) if isinstance(value, dict) else None
+        material = identities.get(semantic) if identities and isinstance(value, dict) else None
         if material:
             semantic = stable_hash({"material_id": material["material_id"],
                                     "content": material["sha256"], "mime": material["content_type"],

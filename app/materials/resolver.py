@@ -27,6 +27,22 @@ class MaterialPrefetchCache:
     fallbacks_by_id: dict[str, dict[str, Any]] = field(default_factory=dict)
     objects_by_id: dict[str, dict[str, Any]] = field(default_factory=dict)
     bytes_by_object_id: dict[str, bytes] = field(default_factory=dict)
+    verified_object_ids: set[str] = field(default_factory=set)
+    remaining_reads_by_object_id: dict[str, int] | None = None
+
+    def arm_single_dispatch_budget(self, object_read_counts: dict[str, int]) -> None:
+        """Enable post-seal per-object eviction once expected reads finish."""
+        self.remaining_reads_by_object_id = {
+            oid: count
+            for oid, count in object_read_counts.items()
+            if oid in self.bytes_by_object_id and count > 0
+        }
+
+    def clear_bytes(self) -> None:
+        """Release prefetched raw object bytes while retaining row metadata."""
+        self.bytes_by_object_id.clear()
+        self.verified_object_ids.clear()
+        self.remaining_reads_by_object_id = None
 
 
 _ACTIVE_IO_CACHE: ContextVar[MaterialPrefetchCache | None] = ContextVar(
@@ -36,6 +52,20 @@ _ACTIVE_IO_CACHE: ContextVar[MaterialPrefetchCache | None] = ContextVar(
 
 def current_material_io_cache() -> MaterialPrefetchCache | None:
     return _ACTIVE_IO_CACHE.get()
+
+
+def arm_current_prefetched_read_budget(object_read_counts: dict[str, int]) -> None:
+    """Arm single-dispatch byte eviction on the active task's material cache."""
+    cache = _ACTIVE_IO_CACHE.get()
+    if cache is not None:
+        cache.arm_single_dispatch_budget(object_read_counts)
+
+
+def clear_current_prefetched_bytes() -> None:
+    """Release cached raw bytes in the active material IO scope."""
+    cache = _ACTIVE_IO_CACHE.get()
+    if cache is not None:
+        cache.clear_bytes()
 
 
 @contextmanager
@@ -335,6 +365,7 @@ class MaterialResolver:
                         f"Material object bytes failed integrity verification: {oid}",
                     )
                 cache.bytes_by_object_id[oid] = data
+                cache.verified_object_ids.add(oid)
 
         for bin_rows in bins:
             await asyncio.gather(*(_fetch_one(obj_row) for obj_row in bin_rows))
@@ -398,8 +429,16 @@ class MaterialResolver:
         )
         if not obj or obj.get("sha256") != binding["content_sha256"]:
             raise ProviderRequestError("MATERIAL_INTEGRITY_MISMATCH", "Frozen fallback object identity changed")
+        cache = _ACTIVE_IO_CACHE.get()
+        oid = str(obj.get("id") or "")
+        already_verified = (
+            cache is not None
+            and bool(oid)
+            and oid in cache.verified_object_ids
+            and oid in cache.bytes_by_object_id
+        )
         data = await self.read_object(obj) if with_bytes else None
-        if data is not None and hashlib.sha256(data).hexdigest() != binding["content_sha256"]:
+        if data is not None and not already_verified and hashlib.sha256(data).hexdigest() != binding["content_sha256"]:
             raise ProviderRequestError("MATERIAL_INTEGRITY_MISMATCH", "Frozen fallback bytes changed")
         return ResolvedMaterial({"id": binding.get("material_id"), "content_type": binding.get("content_type"),
             "filename": binding.get("filename"), "sha256": binding["content_sha256"]}, obj, data)
@@ -408,6 +447,13 @@ class MaterialResolver:
         cache = _ACTIVE_IO_CACHE.get()
         oid = str(obj.get("id") or "")
         if cache is not None and oid and oid in cache.bytes_by_object_id:
+            if cache.remaining_reads_by_object_id is not None and oid in cache.remaining_reads_by_object_id:
+                remaining = cache.remaining_reads_by_object_id[oid] - 1
+                if remaining <= 0:
+                    cache.remaining_reads_by_object_id.pop(oid, None)
+                    cache.verified_object_ids.discard(oid)
+                    return cache.bytes_by_object_id.pop(oid)
+                cache.remaining_reads_by_object_id[oid] = remaining
             return cache.bytes_by_object_id[oid]
         location = ObjectLocation(
             storage_id=obj["storage_id"],
@@ -435,8 +481,15 @@ class MaterialResolver:
         )
         if not obj or obj.get("sha256") != binding.get("projection_sha256"):
             raise ProviderRequestError("MATERIAL_INTEGRITY_MISMATCH", "Frozen document projection identity changed")
+        cache = _ACTIVE_IO_CACHE.get()
+        oid = str(obj.get("id") or object_id)
+        already_verified = (
+            cache is not None
+            and oid in cache.verified_object_ids
+            and oid in cache.bytes_by_object_id
+        )
         data = await self.read_object(obj)
-        if hashlib.sha256(data).hexdigest() != binding["projection_sha256"]:
+        if not already_verified and hashlib.sha256(data).hexdigest() != binding["projection_sha256"]:
             raise ProviderRequestError("MATERIAL_INTEGRITY_MISMATCH", "Frozen document projection bytes changed")
         return data
 

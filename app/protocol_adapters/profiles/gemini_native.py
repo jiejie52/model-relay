@@ -8,7 +8,7 @@ import httpx
 
 from app.protocol_adapters.base import ProviderHTTPError, ProviderRequestError
 from app.protocol_adapters.native_evidence import native_response_facts
-from app.protocol_adapters.wire_projection.http_wire import decode_entity, observed_response_facts, read_raw_response
+from app.protocol_adapters.wire_projection.http_wire import decode_entity, observed_response_facts, post_json_and_read_raw
 from app.protocol_adapters.v2_base import SealedDispatchBundle, StandardizedProviderResult
 from app.observability.http_wire_logger import normalization_active
 from app.runtime.transport_guard import provider_transport
@@ -63,8 +63,7 @@ class GeminiNativeAdapter:
         self.base_url = connection.rest_base
         self._transport = transport
 
-    async def execute(self, context: SealedDispatchBundle) -> StandardizedProviderResult:
-        context.verify_integrity()
+    def _prepare_payload(self, context: SealedDispatchBundle) -> tuple[dict[str, Any], dict[str, Any], int, dict[str, Any]]:
         payload, user_content = self._build_context_payload(context)
 
         self._apply_model_options(payload, context.snapshot)
@@ -105,7 +104,20 @@ class GeminiNativeAdapter:
             for key, value in payload.items():
                 if key not in {"cachedContent", "contents"}:
                     full[key] = value
-            stripped_bytes = max(0, len(serialize_wire(full))-len(serialize_wire(payload)))
+            stripped_bytes = max(0, len(serialize_wire(full)) - len(serialize_wire(payload)))
+            del full
+        evidence_payload = (
+            {"generationConfig": copy.deepcopy(payload["generationConfig"])}
+            if isinstance(payload.get("generationConfig"), dict)
+            else {}
+        )
+        return payload, user_content, stripped_bytes, evidence_payload
+
+    async def execute(self, context: SealedDispatchBundle) -> StandardizedProviderResult:
+        context.verify_integrity()
+        payload, user_content, stripped_bytes, evidence_payload = self._prepare_payload(context)
+        payload_box = [payload]
+        del payload
 
         model = str(context.snapshot.get("upstream_model") or context.snapshot["model"])
         url = self.connection.api_url(f"models/{model}:generateContent")
@@ -122,10 +134,13 @@ class GeminiNativeAdapter:
             pool=self.settings.upstream_pool_timeout_seconds,
         )
         async with httpx.AsyncClient(timeout=timeout, verify=True, transport=provider_transport(self.settings, "gemini", self._transport, url, connection=self.connection)) as client:
-            async with client.stream("POST", url, headers=headers, json=payload) as response:
-                raw = await read_raw_response(response, log_context={"request_id": context.request_id, "session_id": context.session_id, "provider": "gemini", "connection_id": context.snapshot.get("connection_id"), "model": context.snapshot.get("model")})
-                status = response.status_code
-                response_headers = dict(response.headers)
+            status, response_headers, raw = await post_json_and_read_raw(
+                client,
+                url,
+                headers=headers,
+                payload_box=payload_box,
+                log_context={"request_id": context.request_id, "session_id": context.session_id, "provider": "gemini", "connection_id": context.snapshot.get("connection_id"), "model": context.snapshot.get("model")},
+            )
         if not 200 <= status < 300:
             raise ProviderHTTPError(
                 status,
@@ -205,7 +220,7 @@ class GeminiNativeAdapter:
             history_entry={"transport_history": transport_history},
             http_status=status,
             provider_request_id=self._request_id(response_headers),
-            observed=native_response_facts(data,payload,context,self.connection,observed_response_facts(
+            observed=native_response_facts(data,evidence_payload,context,self.connection,observed_response_facts(
                 response_headers,
                 body_model=(str(data.get("modelVersion")).removeprefix("models/") if data.get("modelVersion") else None),
                 protocol="gemini_native",
