@@ -223,22 +223,52 @@ class OpenAICompatibleResponsesProvider:
             exc.unknown_completion = True
             raise exc from cause
 
-        from app.protocol_adapters.wire_projection.responses_wire import observe_responses_outcome
+        from app.observability.response_capture import current_response_capture
+        from app.protocol_adapters.wire_projection.responses_wire import (
+            describe_responses_outcome_failure,
+            extract_responses_request_tools,
+            observe_responses_outcome,
+            responses_output_types,
+        )
 
-        outcome = observe_responses_outcome(data)
+        request_tools = extract_responses_request_tools(request_snapshot, payload=payload)
+        outcome = observe_responses_outcome(data, request_tools=request_tools)
+        strict_completion = (
+            request_snapshot.get("response_completion_contract") is not None
+            or bool(payload.get("store"))
+        )
         legacy_missing_status = (
             isinstance(data, dict) and ("status" not in data or data["status"] is None)
-            and not data.get("error") and not payload["store"]
-            and not request_snapshot.get("response_completion_contract")
+            and not data.get("error") and not strict_completion
         )
+        failure_code: str | None = None
         if outcome["completion"] != "completed" and not legacy_missing_status:
-            exc = ProviderHTTPError(response_status, raw, "Responses generation did not complete",
+            failure_code = "RESPONSES_GENERATION_" + outcome["completion"].upper()
+        elif strict_completion and outcome["pending_client_tool"]:
+            failure_code = "RESPONSES_COMPLETION_CONTRACT_VIOLATION"
+
+        if failure_code is not None:
+            diagnostics = current_response_capture()
+            if isinstance(diagnostics, dict):
+                diagnostics["reason_code"] = failure_code
+                diagnostics["responses_outcome"] = {
+                    **outcome,
+                    "output_types": responses_output_types(data),
+                }
+            message = (
+                describe_responses_outcome_failure(data, outcome)
+                if failure_code == "RESPONSES_COMPLETION_CONTRACT_VIOLATION"
+                else f"Responses generation did not complete: {describe_responses_outcome_failure(data, outcome)}"
+            )
+            exc = ProviderHTTPError(
+                response_status, raw, message,
                 content_type=response_headers.get("content-type"),
                 content_encoding=response_headers.get("content-encoding"),
                 request_id=response_headers.get("x-request-id"), response_headers=response_headers,
-                phase="responses_completion")
-            exc.code = "RESPONSES_GENERATION_" + outcome["completion"].upper()
-            exc.unknown_completion = outcome["completion"] == "unknown"
+                phase="responses_completion",
+            )
+            exc.code = failure_code
+            exc.unknown_completion = (failure_code == "RESPONSES_GENERATION_UNKNOWN")
             raise exc
 
         text = self.extract_visible_text(data)
@@ -442,31 +472,10 @@ class OpenAICompatibleResponsesProvider:
 
     @staticmethod
     def extract_visible_text(data: dict[str, Any]) -> str:
-        if isinstance(data.get("output_text"), str):
-            return data["output_text"]
+        """Delegate final Responses visible-text extraction to `responses_wire`."""
+        from app.protocol_adapters.wire_projection.responses_wire import extract_responses_visible_text
 
-        pieces: list[str] = []
-        output = data.get("output")
-        if not isinstance(output, list):
-            return ""
-
-        for item in output:
-            if not isinstance(item, dict):
-                continue
-            if item.get("type") == "output_text" and isinstance(item.get("text"), str):
-                pieces.append(item["text"])
-
-            content = item.get("content")
-            if not isinstance(content, list):
-                continue
-            for part in content:
-                if not isinstance(part, dict):
-                    continue
-                if part.get("type") in {"output_text", "text"} and isinstance(
-                    part.get("text"), str
-                ):
-                    pieces.append(part["text"])
-        return "\n".join(piece for piece in pieces if piece)
+        return extract_responses_visible_text(data)
 
     @staticmethod
     def extract_cached_tokens(usage: dict[str, Any]) -> int | None:

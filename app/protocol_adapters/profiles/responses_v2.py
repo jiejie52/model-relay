@@ -199,8 +199,12 @@ class ResponsesV2Adapter:
         if not new_handle and result.response_id:
             new_handle = result.response_id
 
-        from app.protocol_adapters.wire_projection.responses_wire import observe_responses_outcome
-        observed["responses_outcome"] = observe_responses_outcome(result.raw_json)
+        from app.protocol_adapters.wire_projection.responses_wire import (
+            extract_responses_request_tools,
+            observe_responses_outcome,
+        )
+        request_tools = extract_responses_request_tools(snapshot, payload=result.request_payload)
+        observed["responses_outcome"] = observe_responses_outcome(result.raw_json, request_tools=request_tools)
         observed["store_observed"] = result.raw_json.get("store") if type(result.raw_json.get("store")) is bool else None
         if effective_mode in {"stateful_root_init", "stateful_anchor_delta", "stateless_full_replay"}:
             observed["continuation_stored"] = store_state

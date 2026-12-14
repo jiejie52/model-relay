@@ -117,7 +117,194 @@ def project_responses_head(payload, snapshot, parent_id):
         payload["tools"] = head["tools"]
 
 
-def observe_responses_outcome(data):
+_TOOL_CALL_ITEM_TYPES = frozenset({
+    "function_call",
+    "custom_tool_call",
+    "web_search_call",
+    "file_search_call",
+    "code_interpreter_call",
+    "mcp_call",
+    "mcp_approval_request",
+    "image_generation_call",
+})
+
+
+def _responses_item_text_and_refusal(item: Any) -> tuple[str, bool]:
+    """Return `(non_empty_text, has_refusal)` for a Responses assistant output item."""
+    if not isinstance(item, dict):
+        return "", False
+    item_type = item.get("type")
+    if item_type == "output_text":
+        text = item.get("text")
+        return (text if isinstance(text, str) and text.strip() else ""), False
+    if item_type not in {None, "message"} or item.get("role") not in {None, "assistant"}:
+        return "", False
+    content = item.get("content")
+    if not isinstance(content, list):
+        return "", False
+    pieces: list[str] = []
+    has_refusal = False
+    for part in content:
+        if not isinstance(part, dict):
+            continue
+        part_type = part.get("type")
+        if part_type in {"output_text", "text"} and isinstance(part.get("text"), str) and part["text"]:
+            pieces.append(part["text"])
+        elif part_type == "refusal":
+            has_refusal = True
+    joined = "\n".join(pieces)
+    return (joined if joined.strip() else ""), has_refusal
+
+
+def _resolved_tool_outputs(output: list[Any]) -> tuple[set[str], set[str], set[str]]:
+    """Collect resolved call/approval identifiers explicitly answered inside `output`."""
+    function_outputs: set[str] = set()
+    custom_outputs: set[str] = set()
+    approval_responses: set[str] = set()
+    for item in output:
+        if not isinstance(item, dict):
+            continue
+        item_type = item.get("type")
+        if item_type == "function_call_output":
+            call_id = item.get("call_id")
+            if isinstance(call_id, str) and call_id:
+                function_outputs.add(call_id)
+        elif item_type == "custom_tool_call_output":
+            call_id = item.get("call_id")
+            if isinstance(call_id, str) and call_id:
+                custom_outputs.add(call_id)
+        elif item_type == "mcp_approval_response":
+            approval_id = item.get("approval_request_id")
+            if isinstance(approval_id, str) and approval_id:
+                approval_responses.add(approval_id)
+    return function_outputs, custom_outputs, approval_responses
+
+
+def _is_declared_custom_tool(declared_tools: list[Any], call_name: Any) -> bool:
+    """Return True when frozen request `tools` authorize a matching client `custom` tool."""
+    for tool in declared_tools:
+        if not isinstance(tool, dict) or tool.get("type") != "custom":
+            continue
+        tool_name = tool.get("name")
+        if not isinstance(tool_name, str) or not tool_name:
+            return True
+        if not isinstance(call_name, str) or not call_name or tool_name == call_name:
+            return True
+    return False
+
+
+def _has_completed_assistant_output(tail_items: list[Any]) -> bool:
+    """Verify at least one non-commentary completed assistant output appears in `tail_items`."""
+    for item in tail_items:
+        if not isinstance(item, dict) or item.get("status") not in {None, "completed"}:
+            continue
+        if item.get("phase") == "commentary":
+            continue
+        text, has_refusal = _responses_item_text_and_refusal(item)
+        if text or has_refusal:
+            return True
+    return False
+
+
+def extract_responses_visible_text(data: dict[str, Any]) -> str:
+    """Extract only final business assistant text from a Responses payload.
+
+    Preference order preserves full raw items in archival storage while keeping
+    pre-tool chatter and `commentary` messages out of business output:
+    1) `phase == "final_answer"` messages; 2) exclude `phase == "commentary"`;
+    3) when tool calls exist with post-tool output, only messages after the
+    last tool call; otherwise top-level `output_text` when `output` lacks entries.
+    """
+    if not isinstance(data, dict):
+        return ""
+    output = data.get("output")
+    if not isinstance(output, list):
+        return data["output_text"] if isinstance(data.get("output_text"), str) else ""
+
+    last_tool_idx = -1
+    post_tool_refusal = False
+    entries: list[tuple[int, str | None, str]] = []
+    for idx, item in enumerate(output):
+        if isinstance(item, dict) and item.get("type") in _TOOL_CALL_ITEM_TYPES:
+            last_tool_idx = idx
+            continue
+        text, has_refusal = _responses_item_text_and_refusal(item)
+        phase = item.get("phase") if isinstance(item, dict) and isinstance(item.get("phase"), str) else None
+        if has_refusal and last_tool_idx >= 0 and phase != "commentary":
+            post_tool_refusal = True
+        if text:
+            entries.append((idx, phase, text))
+
+    if not entries:
+        return "" if post_tool_refusal else (data["output_text"] if isinstance(data.get("output_text"), str) else "")
+
+    final_phase = [text for _, phase, text in entries if phase == "final_answer"]
+    if final_phase:
+        return "\n".join(final_phase)
+
+    non_commentary = [(idx, text) for idx, phase, text in entries if phase != "commentary"]
+    if not non_commentary:
+        return ""
+
+    if last_tool_idx >= 0:
+        post_tool = [text for idx, text in non_commentary if idx > last_tool_idx]
+        if post_tool:
+            return "\n".join(post_tool)
+        if post_tool_refusal:
+            return ""
+
+    return "\n".join(text for _, text in non_commentary)
+
+
+def extract_responses_request_tools(
+    snapshot: dict[str, Any] | None,
+    *,
+    payload: dict[str, Any] | None = None,
+) -> list[Any]:
+    """Return the frozen Responses `tools` list for completion outcome qualification."""
+    if isinstance(payload, dict):
+        tools = payload.get("tools")
+        return list(tools) if isinstance(tools, list) else []
+    if not isinstance(snapshot, dict):
+        return []
+    head = snapshot.get("normalized_head")
+    if isinstance(head, dict) and "tools" in head:
+        tools = head.get("tools")
+        return list(tools) if isinstance(tools, list) else []
+    if isinstance(snapshot.get("tools"), list):
+        return list(snapshot["tools"])
+    from app.core.idempotency import CANONICAL_REQUEST_VERSIONS
+    if str(snapshot.get("schema_version") or "") not in CANONICAL_REQUEST_VERSIONS:
+        provider_payload = snapshot.get("provider_payload")
+        if isinstance(provider_payload, dict) and isinstance(provider_payload.get("tools"), list):
+            return list(provider_payload["tools"])
+    return []
+
+
+def responses_output_types(data: Any, *, limit: int = 16) -> list[str]:
+    """Return structural `output[].type` labels without business content."""
+    output = data.get("output") if isinstance(data, dict) else None
+    if not isinstance(output, list):
+        return []
+    return [
+        str(item.get("type") or "<unknown>") if isinstance(item, dict) else f"<{type(item).__name__}>"
+        for item in output[:limit]
+    ]
+
+
+def describe_responses_outcome_failure(data: Any, outcome: dict[str, Any]) -> str:
+    """Format a safe structural diagnostic summary for Responses completion failures."""
+    output_types = responses_output_types(data)
+    return (
+        "Archived Responses result is not a completed business turn "
+        f"(completion={outcome.get('completion')}, status={outcome.get('status')}, "
+        f"pending_client_tool={outcome.get('pending_client_tool')}, "
+        f"refusal={outcome.get('refusal')}, reason={outcome.get('reason')}, "
+        f"output_types={output_types})"
+    )
+
+
+def observe_responses_outcome(data, *, request_tools=None):
     """Use native Responses facts for inference, probe qualification and commit recovery."""
     if not isinstance(data, dict):
         return {"completion": "unknown", "status": None, "reason": "invalid_response_object",
@@ -133,10 +320,46 @@ def observe_responses_outcome(data):
     else:
         completion = "unknown"
     output = data.get("output") if isinstance(data.get("output"), list) else []
+
+    if isinstance(request_tools, (list, tuple)):
+        tools_known, declared_tools = True, list(request_tools)
+    elif isinstance(data.get("tools"), list):
+        tools_known, declared_tools = True, list(data["tools"])
+    else:
+        tools_known, declared_tools = False, []
+
+    function_outputs, custom_outputs, approval_responses = _resolved_tool_outputs(output)
+    pending_client_tool = False
+    for idx, item in enumerate(output):
+        if not isinstance(item, dict):
+            continue
+        item_type = item.get("type")
+        if item_type == "function_call":
+            call_id = item.get("call_id")
+            if not (isinstance(call_id, str) and call_id and call_id in function_outputs):
+                pending_client_tool = True
+                break
+        elif item_type == "mcp_approval_request":
+            approval_id = item.get("id") or item.get("call_id")
+            if not (isinstance(approval_id, str) and approval_id and approval_id in approval_responses):
+                pending_client_tool = True
+                break
+        elif item_type == "custom_tool_call":
+            call_id = item.get("call_id")
+            if isinstance(call_id, str) and call_id and call_id in custom_outputs:
+                continue
+            if (
+                not tools_known
+                or _is_declared_custom_tool(declared_tools, item.get("name"))
+                or item.get("status") not in {None, "completed"}
+                or not _has_completed_assistant_output(output[idx + 1:])
+            ):
+                pending_client_tool = True
+                break
+
     return {
         "completion": completion, "status": status, "reason": reason,
-        "pending_client_tool": any(isinstance(item, dict) and item.get("type") in {
-            "function_call", "custom_tool_call", "mcp_approval_request"} for item in output),
+        "pending_client_tool": pending_client_tool,
         "refusal": any(isinstance(part, dict) and part.get("type") == "refusal"
                        for item in output if isinstance(item, dict)
                        for part in (item.get("content") if isinstance(item.get("content"), list) else [])),

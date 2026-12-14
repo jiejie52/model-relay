@@ -68,17 +68,22 @@ class ResultCommitter:
                 exc.provider_success_object_id = fact.provisional_raw_object_id
                 exc.provider_output_object_id = fact.provisional_output_object_id
                 raise
-        if snapshot.get("protocol") == "responses":
-            from app.protocol_adapters.wire_projection.responses_wire import observe_responses_outcome
+        if effective_protocol == "responses":
+            from app.protocol_adapters.wire_projection.responses_wire import (
+                describe_responses_outcome_failure,
+                extract_responses_request_tools,
+                observe_responses_outcome,
+            )
 
-            outcome = observe_responses_outcome(result.raw_json)
+            request_tools = extract_responses_request_tools(snapshot)
+            outcome = observe_responses_outcome(result.raw_json, request_tools=request_tools)
             strict_completion = (snapshot.get("response_completion_contract") is not None
                                  or (fact.continuation_binding or {}).get("store_upstream_state") is True)
             if (outcome["completion"] == "failed"
                     or (strict_completion and outcome["completion"] != "completed")
                     or (strict_completion and outcome["pending_client_tool"])):
                 exc = ProviderRequestError("RESPONSES_COMPLETION_CONTRACT_VIOLATION",
-                                           "Archived Responses result is not a completed business turn")
+                                           describe_responses_outcome_failure(result.raw_json, outcome))
                 exc.provider_success_object_id = fact.provisional_raw_object_id
                 exc.provider_output_object_id = fact.provisional_output_object_id
                 raise exc

@@ -94,8 +94,13 @@ def _responses_facts(data, payload, context, result):
             result["billing_tier"] = "official_direct"
     if result.get("native_constraint_enforced") is False or result.get("protocol_downgraded") is True or result.get("json_repaired") is True:
         return result
-    from app.protocol_adapters.wire_projection.responses_wire import observe_responses_outcome
-    if observe_responses_outcome(data).get("completion") != "completed":
+    from app.protocol_adapters.wire_projection.responses_wire import (
+        extract_responses_request_tools,
+        observe_responses_outcome,
+    )
+    request_tools = extract_responses_request_tools(context.snapshot, payload=payload)
+    outcome = observe_responses_outcome(data, request_tools=request_tools)
+    if outcome.get("completion") != "completed" or outcome.get("pending_client_tool"):
         return result
     text_cfg = payload.get("text")
     fmt = text_cfg.get("format") if isinstance(text_cfg, dict) else None
