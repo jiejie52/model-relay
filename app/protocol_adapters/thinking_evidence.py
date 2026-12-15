@@ -26,7 +26,9 @@ def extract_thinking_evidence(data, protocol, observed):
         usage = data.get("usage") or {}
         detail = usage.get("output_tokens_details") or usage.get("completion_tokens_details") or {}
         tokens = count(detail.get("reasoning_tokens"))
+        if tokens is None: tokens = count(detail.get("thinking_tokens"))
         if tokens is None: tokens = count(usage.get("reasoning_tokens"))
+        if tokens is None: tokens = count(usage.get("thinking_tokens"))
         output = data.get("output") or data.get("content") or []
         if isinstance(output, (list, tuple)) and any(isinstance(b, dict) and b.get("type") in {"thinking", "redacted_thinking", "reasoning"} for b in output):
             blocks = True

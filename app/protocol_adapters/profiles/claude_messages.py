@@ -7,7 +7,12 @@ from typing import Any
 import httpx
 
 from app.protocol_adapters.base import ProviderHTTPError, ProviderRequestError
-from app.protocol_adapters.wire_projection.http_wire import decode_entity, observed_response_facts, post_json_and_read_raw
+from app.protocol_adapters.wire_projection.http_wire import (
+    decode_entity,
+    observed_response_facts,
+    post_json_and_read_claude_sse,
+    post_json_and_read_raw,
+)
 from app.protocol_adapters.v2_base import SealedDispatchBundle, StandardizedProviderResult
 from app.observability.http_wire_logger import normalization_active
 from app.runtime.transport_guard import provider_transport
@@ -112,12 +117,15 @@ class ClaudeMessagesV2Adapter:
         instructions = context.snapshot.get("instructions")
         if instructions:
             payload["system"] = str(instructions)
+        if bool(getattr(self.settings, "claude_messages_internal_streaming", True)):
+            payload["stream"] = True
         self._apply_thinking_and_output(payload, context.snapshot)
         self._apply_cache_binding(payload, context.cache_execution_binding or {})
         return payload, user_message
 
     async def execute(self, context: SealedDispatchBundle) -> StandardizedProviderResult:
         context.verify_integrity()
+        internal_stream = bool(getattr(self.settings, "claude_messages_internal_streaming", True))
         payload, user_message = await self._build_payload(context)
         payload_box = [payload]
         del payload
@@ -127,17 +135,23 @@ class ClaudeMessagesV2Adapter:
             "x-api-key": self.api_key,
             "anthropic-version": "2023-06-01",
             "Content-Type": "application/json",
-            "Accept": "application/json",
+            "Accept": "text/event-stream, application/json" if internal_stream else "application/json",
             "Accept-Encoding": "identity",
         }
+        read_timeout = (
+            getattr(self.settings, "upstream_stream_idle_timeout_seconds", 180.0)
+            if internal_stream
+            else getattr(self.settings, "upstream_read_timeout_seconds", 900.0)
+        )
         timeout = httpx.Timeout(
             connect=self.settings.upstream_connect_timeout_seconds,
-            read=None,
+            read=read_timeout,
             write=self.settings.upstream_write_timeout_seconds,
             pool=self.settings.upstream_pool_timeout_seconds,
         )
+        sender = post_json_and_read_claude_sse if internal_stream else post_json_and_read_raw
         async with httpx.AsyncClient(timeout=timeout, verify=True, transport=provider_transport(self.settings, "claude", url=url)) as client:
-            status, response_headers, raw = await post_json_and_read_raw(
+            status, response_headers, raw = await sender(
                 client,
                 url,
                 headers=headers,

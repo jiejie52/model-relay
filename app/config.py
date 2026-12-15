@@ -7,7 +7,7 @@ from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
-RELAY_VERSION = "10.17.0"
+RELAY_VERSION = "10.18.0"
 BUILD_GIT_SHA = os.getenv("BUILD_GIT_SHA", "unknown")
 
 
@@ -77,6 +77,8 @@ class Settings(BaseSettings):
     model_workbook_file: str = "config/model_management_v2.xlsx"
     credential_env_file: str | None = ".env"
     configuration_io_timeout_seconds: float = Field(5,gt=0,le=30)
+    configuration_snapshot_fetch_concurrency: int = Field(8, ge=1, le=32)
+    configuration_retained_bundle_enabled: bool = True
     configuration_probe_timeout_seconds: float = Field(35,gt=0,le=120)
     configuration_verification_ttl_seconds: int = Field(86400,ge=60,le=604800)
     model_control_plane_json: str | None = None
@@ -116,7 +118,10 @@ class Settings(BaseSettings):
     # network-quiescent so Railway can put it to sleep. Outside Railway this
     # behavior stays disabled unless WORKER_WAKE_URL is explicitly configured.
     worker_follow_api: bool = True
-    worker_api_activity_grace_seconds: float = 5.0
+    worker_api_activity_grace_seconds: float = Field(30.0, ge=0.0, le=600.0)
+    worker_post_job_grace_seconds: float = Field(30.0, ge=0.0, le=600.0)
+    worker_session_warm_hold_seconds: float = Field(300.0, ge=0.0, le=1800.0)
+    worker_warm_check_interval_seconds: float = Field(15.0, ge=1.0, le=300.0)
     worker_wake_min_interval_seconds: float = 2.0
     worker_wake_timeout_seconds: float = 3.0
     worker_service_name: str = "relay-worker"
@@ -161,6 +166,10 @@ class Settings(BaseSettings):
 
     upstream_connect_timeout_seconds: float = 30.0
     upstream_write_timeout_seconds: float = 120.0
+    upstream_read_timeout_seconds: float = Field(900.0, gt=0.0, le=3600.0)
+    upstream_stream_idle_timeout_seconds: float = Field(180.0, gt=0.0, le=3600.0)
+    claude_messages_internal_streaming: bool = True
+    provider_progress_log_interval_seconds: float = Field(30.0, ge=0.0, le=300.0)
     upstream_pool_timeout_seconds: float = 30.0
     upstream_write_chunk_bytes: int = Field(65536, ge=4096, le=4 * 1024 * 1024)
     upstream_send_body_max_seconds: float = Field(600.0, gt=0, le=3600.0)

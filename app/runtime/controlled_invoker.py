@@ -50,6 +50,7 @@ def _transport_failure_diagnostics(diagnostics: dict[str, Any]) -> dict[str, Any
         "request_body_bytes_written": diagnostics.get("request_body_bytes_written"),
         "request_body_chunks_written": diagnostics.get("request_body_chunks_written"),
         "in_flight_chunk_bytes": diagnostics.get("in_flight_chunk_bytes"),
+        "stream_events_received": diagnostics.get("stream_events_received"),
         "response_headers_received": diagnostics.get("response_headers_received"),
         "tcp_connect_completed": diagnostics.get("tcp_connect_completed"),
         "tls_handshake_completed": diagnostics.get("tls_handshake_completed"),
@@ -170,6 +171,33 @@ class ControlledInvoker:
                 "application/json")
 
         diagnostics["_recorder"] = archive_response
+        progress_interval = float(getattr(self.settings, "provider_progress_log_interval_seconds", 30.0) or 0.0)
+
+        async def _emit_progress_loop() -> None:
+            while True:
+                await asyncio.sleep(progress_interval)
+                log_info(
+                    logger,
+                    "provider_call_progress",
+                    request_id=state.request_id,
+                    session_id=state.session_id,
+                    provider=state.snapshot.get("provider"),
+                    connection_id=state.snapshot.get("connection_id"),
+                    model=state.snapshot.get("model"),
+                    phase="model_inference",
+                    transport_phase=diagnostics.get("phase"),
+                    request_body_bytes=diagnostics.get("request_body_bytes"),
+                    request_body_bytes_written=diagnostics.get("request_body_bytes_written"),
+                    request_body_chunks_written=diagnostics.get("request_body_chunks_written"),
+                    response_headers_received=diagnostics.get("response_headers_received", False),
+                    bytes_received=diagnostics.get("bytes_received", 0),
+                    stream_events_received=diagnostics.get("stream_events_received"),
+                    elapsed_ms=elapsed_ms(provider_started_ms),
+                )
+
+        progress_task: asyncio.Task[None] | None = (
+            asyncio.create_task(_emit_progress_loop()) if progress_interval > 0.0 else None
+        )
         try:
             state.wire["phase"] = "inference"
             arm_current_prefetched_read_budget(_expected_dispatch_object_reads(state))
@@ -246,6 +274,10 @@ class ControlledInvoker:
                 **failed_cache_observation,
             )
             raise
+        finally:
+            if progress_task is not None:
+                progress_task.cancel()
+                await asyncio.gather(progress_task, return_exceptions=True)
         diagnostics["phase"] = "response_parsed"
         cache_mechanism = (state.cache_binding or {}).get("mechanism")
         provider_cache_observation = {}

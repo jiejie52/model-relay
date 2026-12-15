@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import timedelta
 import logging
 import os
 import secrets
@@ -99,6 +100,9 @@ class RelayWorker:
         self._control_server: uvicorn.Server | None = None
         self._last_anchor_reap_monotonic: float | None = None
         self._anchor_reap_schema_warned = False
+        self._warm_session_cache_until: float = 0.0
+        self._warm_session_cached_active: bool = False
+        self._warm_hold_logged: bool = False
 
     @classmethod
     async def create(cls):
@@ -127,6 +131,7 @@ class RelayWorker:
             self._active_until,
             time.monotonic() + settings.worker_api_activity_grace_seconds,
         )
+        self._warm_session_cache_until = 0.0
         self._wake_requested.set()
         if was_quiescent:
             log_info(
@@ -268,11 +273,10 @@ class RelayWorker:
                 job = await self.repo.claim_job_v2(self.worker_id)
                 if not job:
                     if self._follow_api_enabled and time.monotonic() >= self._active_until:
-                        if await self._has_unfinished_pool_job():
-                            # A live or stale lease may belong to this process, a
-                            # prior Worker incarnation, or another replica. Keep the
-                            # service active until every in-pool task is resolved or
-                            # becomes claimable/recoverable.
+                        if await self._has_unfinished_pool_job() or await self._has_warm_session_activity():
+                            # A live or stale lease, or a newly created warm Session
+                            # awaiting its initial Request, keeps the Worker ready
+                            # for immediate pickup until the bounded window expires.
                             try:
                                 await asyncio.wait_for(
                                     self.stop_requested.wait(),
@@ -303,6 +307,10 @@ class RelayWorker:
                         await self._process_legacy(job)
                 finally:
                     self._busy = False
+                    self._warm_session_cache_until = 0.0
+                    post_grace = float(getattr(settings, "worker_post_job_grace_seconds", 30.0) or 0.0)
+                    if self._follow_api_enabled and post_grace > 0.0:
+                        self._active_until = max(self._active_until, time.monotonic() + post_grace)
                 await self._maybe_reap_continuation_anchors()
             except asyncio.CancelledError:
                 raise
@@ -357,6 +365,82 @@ class RelayWorker:
             lease_expires_at=row.get("lease_expires_at"),
         )
         return True
+
+    async def _has_warm_session_activity(self) -> bool:
+        hold_seconds = float(getattr(settings, "worker_session_warm_hold_seconds", 300.0) or 0.0)
+        if hold_seconds <= 0.0:
+            return False
+        now_mono = time.monotonic()
+        if now_mono < self._warm_session_cache_until:
+            return self._warm_session_cached_active
+        now_utc = utcnow()
+        now_iso = now_utc.isoformat()
+        cutoff_iso = (now_utc - timedelta(seconds=hold_seconds)).isoformat()
+        active_row = None
+        reason = None
+        try:
+            for execution_pool in sorted(settings.worker_pool_set):
+                rows = await self.backend.select(
+                    "relay_sessions",
+                    filters={
+                        "execution_pool": f"eq.{execution_pool}",
+                        "active_request_id": "not.is.null",
+                        "expires_at": f"gt.{now_iso}",
+                    },
+                    select="id,created_at,active_request_id,history_version",
+                    limit=1,
+                )
+                if rows:
+                    active_row = rows[0]
+                    reason = "active_request_reserved"
+                    break
+                rows = await self.backend.select(
+                    "relay_sessions",
+                    filters={
+                        "execution_pool": f"eq.{execution_pool}",
+                        "history_version": "eq.0",
+                        "created_at": f"gt.{cutoff_iso}",
+                        "expires_at": f"gt.{now_iso}",
+                    },
+                    select="id,created_at,active_request_id,history_version",
+                    limit=1,
+                )
+                if rows:
+                    active_row = rows[0]
+                    reason = "new_session_warm_hold"
+                    break
+        except Exception as exc:
+            log_warning(
+                logger,
+                "worker_warm_session_check_failed",
+                worker_id=self.worker_id,
+                exception_type=type(exc).__name__,
+            )
+            self._warm_session_cached_active = False
+            self._warm_session_cache_until = now_mono + float(
+                getattr(settings, "worker_warm_check_interval_seconds", 15.0) or 15.0
+            )
+            return False
+
+        self._warm_session_cached_active = active_row is not None
+        self._warm_session_cache_until = now_mono + float(
+            getattr(settings, "worker_warm_check_interval_seconds", 15.0) or 15.0
+        )
+        if active_row is not None:
+            if not self._warm_hold_logged:
+                self._warm_hold_logged = True
+                log_info(
+                    logger,
+                    "worker_sleep_deferred_warm_session",
+                    worker_id=self.worker_id,
+                    session_id=active_row.get("id"),
+                    active_request_id=active_row.get("active_request_id"),
+                    reason=reason,
+                    hold_seconds=hold_seconds,
+                )
+        else:
+            self._warm_hold_logged = False
+        return self._warm_session_cached_active
 
     async def _wait_quiescent(self) -> None:
         # The immediately preceding claim returned no job, so the serial Worker

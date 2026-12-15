@@ -95,16 +95,18 @@ class WorkerWakeNotifier:
             "Authorization": f"Bearer {settings.relay_api_token.get_secret_value()}",
             "X-Relay-Wake-Reason": reason[:120],
         }
-        for attempt in (1, 2):
+        retry_delays = (0.5, 1.5)
+        max_attempts = len(retry_delays) + 1
+        for attempt in range(1, max_attempts + 1):
             try:
                 response = await self._client.post(self.url, headers=headers)
                 if 200 <= response.status_code < 300:
                     return
                 # Railway documents that the first request to a sleeping service
-                # can return 502 while still waking it. Retry once after a short
-                # delay without blocking the caller-facing API request.
-                if attempt == 1 and response.status_code in {502, 503, 504}:
-                    await asyncio.sleep(0.5)
+                # can return 502 while still waking it. Retry with bounded backoff
+                # without blocking the caller-facing API request.
+                if attempt < max_attempts and response.status_code in {502, 503, 504}:
+                    await asyncio.sleep(retry_delays[attempt - 1])
                     continue
                 log_warning(
                     logger,
@@ -115,8 +117,8 @@ class WorkerWakeNotifier:
                 )
                 return
             except httpx.HTTPError as exc:
-                if attempt == 1:
-                    await asyncio.sleep(0.5)
+                if attempt < max_attempts:
+                    await asyncio.sleep(retry_delays[attempt - 1])
                     continue
                 log_warning(
                     logger,
