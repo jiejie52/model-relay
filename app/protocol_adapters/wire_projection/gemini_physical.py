@@ -185,6 +185,7 @@ def _build_gemini_physical_cache_plan_v10(
     cache_material_projection: dict[str, Any] | None = None,
     placement_session: dict[str, Any] | None = None,
     placement_history: list[dict[str, Any]] | None = None,
+    sealed_ordered_parts: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     if snapshot.get("material_placement_plan"):
         from app.protocol_adapters.wire_projection.gemini_native_prefix import build_native_prefix_plan
@@ -197,11 +198,17 @@ def _build_gemini_physical_cache_plan_v10(
             context_plan=context_plan,
             placement_session=placement_session,
             placement_history=placement_history,
+            sealed_ordered_parts=sealed_ordered_parts,
         )
 
     model = str(snapshot.get("upstream_model") or snapshot.get("model") or "").strip()
     native = project_history_contents(history)
-    current = project_current_user_content(snapshot, material_ids=material_ids, material_bindings=material_bindings)
+    current = project_current_user_content(
+        snapshot,
+        material_ids=material_ids,
+        material_bindings=material_bindings,
+        sealed_ordered_parts=sealed_ordered_parts,
+    )
     system = project_system_instruction(snapshot)
     if system is None and session.get("frozen_instructions"):
         system = {"parts": [{"text": str(session["frozen_instructions"])}]}
@@ -354,6 +361,7 @@ def build_gemini_physical_cache_plan(
     cache_material_projection: dict[str, Any] | None = None,
     placement_session: dict[str, Any] | None = None,
     placement_history: list[dict[str, Any]] | None = None,
+    sealed_ordered_parts: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Freeze Gemini's provider-facing cache layout from canonical inputs.
 
@@ -391,7 +399,8 @@ def build_gemini_physical_cache_plan(
         from app.protocol_adapters.wire_projection.gemini_native_prefix import build_native_prefix_plan
         return build_native_prefix_plan(snapshot=snapshot, session=session, history=history,
             material_ids=material_ids, material_bindings=material_bindings, context_plan=context_plan,
-            placement_session=placement_session, placement_history=placement_history)
+            placement_session=placement_session, placement_history=placement_history,
+            sealed_ordered_parts=sealed_ordered_parts)
     if layout_version == GEMINI_PHYSICAL_LAYOUT_VERSION_V10:
         return _build_gemini_physical_cache_plan_v10(
             snapshot=snapshot,
@@ -403,6 +412,7 @@ def build_gemini_physical_cache_plan(
             cache_material_projection=cache_material_projection,
             placement_session=placement_session,
             placement_history=placement_history,
+            sealed_ordered_parts=sealed_ordered_parts,
         )
     if layout_version == GEMINI_PHYSICAL_LAYOUT_VERSION_V9:
         return _build_gemini_physical_cache_plan_v9(
@@ -413,6 +423,7 @@ def build_gemini_physical_cache_plan(
             material_bindings=material_bindings,
             context_plan=context_plan,
             cache_material_projection=cache_material_projection,
+            sealed_ordered_parts=sealed_ordered_parts,
         )
 
     manifest = (
@@ -525,12 +536,23 @@ def build_gemini_physical_cache_plan(
         snapshot,
         material_ids=material_ids,
         material_bindings=material_bindings,
+        sealed_ordered_parts=sealed_ordered_parts,
     )
     request_material_ids = [mid for mid in material_ids if str(mid) not in cache_material_set]
+    uncached_sealed = (
+        [
+            slot
+            for slot in sealed_ordered_parts
+            if str(slot.get("parent_material_id") or slot.get("material_id") or "") not in cache_material_set
+        ]
+        if sealed_ordered_parts is not None
+        else None
+    )
     current_uncached_user = project_current_user_content(
         snapshot,
         material_ids=request_material_ids,
         material_bindings=material_bindings,
+        sealed_ordered_parts=uncached_sealed,
     )
     current_occurrences = _current_material_occurrences(
         material_ids=material_ids,
@@ -718,6 +740,7 @@ def _build_gemini_physical_cache_plan_v9(
     material_bindings: list[dict[str, Any]],
     context_plan: dict[str, Any],
     cache_material_projection: dict[str, Any] | None,
+    sealed_ordered_parts: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Build layout/9: versioned committed-history prefixes and Request candidates.
 
@@ -855,12 +878,23 @@ def _build_gemini_physical_cache_plan_v9(
         snapshot,
         material_ids=material_ids,
         material_bindings=material_bindings,
+        sealed_ordered_parts=sealed_ordered_parts,
     )
     request_material_ids = [value for value in material_ids if str(value) not in cache_material_set]
+    uncached_sealed = (
+        [
+            slot
+            for slot in sealed_ordered_parts
+            if str(slot.get("parent_material_id") or slot.get("material_id") or "") not in cache_material_set
+        ]
+        if sealed_ordered_parts is not None
+        else None
+    )
     current_uncached_user = project_current_user_content(
         snapshot,
         material_ids=request_material_ids,
         material_bindings=material_bindings,
+        sealed_ordered_parts=uncached_sealed,
     )
     current_occurrences = _current_material_occurrences(
         material_ids=material_ids,

@@ -71,6 +71,10 @@ class RelayRuntimeEngine:
                 )
                 if active is not None or decision["reason"] == "zdr_forbidden":
                     state.wire["upstream_retention"] = decision
+            state.failure_stage = "composite_expand"
+            from app.runtime.composite_expander import expand_for_state
+            await expand_for_state(self.repo, self.storage, self.settings, state)
+            await ensure_execution_allowed(states=("not_sent",))
             state.failure_stage = "material_bind"
             await self.bindings.bind_for_plan(state)
             await ensure_execution_allowed(states=("not_sent",))

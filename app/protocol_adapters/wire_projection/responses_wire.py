@@ -26,17 +26,19 @@ async def project_responses_current_user_item(
     materials: MaterialResolver,
     tenant_id: str,
     conversation_hash: str,
+    sealed_ordered_parts: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Build the single chronological Responses user item with 1 part per material + prompt.
 
     Returns ``{"role": "user", "content": [*material_parts, {"type": "input_text", "text": query}]}``.
-    The part order matches ``material_ids`` 1:1 so ``part_index`` and ``part_digest``
-    align across PhysicalContextProjector, verify_pre_seal_material_invariants,
-    ResponsesV2Adapter, and ResultCommitter.
+    The part order matches ``material_ids`` 1:1 (or ``sealed_ordered_parts`` when composite) so
+    ``part_index`` and ``part_digest`` align across PhysicalContextProjector,
+    verify_pre_seal_material_invariants, ResponsesV2Adapter, and ResultCommitter.
     """
     content: list[dict[str, Any]] = []
     by_id = {str(b.get("material_id")): b for b in (material_bindings or ())}
-    for material_id in material_ids:
+
+    async def _append_material_part(material_id: str) -> None:
         mid = str(material_id)
         frozen = by_id.get(mid) or {}
         resolved = await materials.resolve_frozen(
@@ -55,7 +57,7 @@ async def project_responses_current_user_item(
                     "type": "input_text",
                     "text": f"{begin}\n{projected.decode('utf-8')}\n{end}",
                 })
-                continue
+                return
 
         if mime.startswith("text/") or mime in RESPONSES_TEXT_MIMES:
             with_data = await materials.resolve_frozen(
@@ -66,7 +68,7 @@ async def project_responses_current_user_item(
                 "type": "input_text",
                 "text": f"[material {mid}: {filename}]\n{text}",
             })
-            continue
+            return
 
         representation = str(frozen.get("representation") or "")
         ext_uri = str(frozen.get("external_uri") or "")
@@ -75,7 +77,7 @@ async def project_responses_current_user_item(
                 content.append({"type": "input_image", "image_url": ext_uri})
             else:
                 content.append({"type": "input_file", "file_url": ext_uri})
-            continue
+            return
 
         # Default deterministic inline projection per official OpenAI/xAI Responses specs:
         # images -> input_image data URI; documents -> input_file with filename + data URI.
@@ -92,6 +94,16 @@ async def project_responses_current_user_item(
                 "filename": filename,
                 "file_data": data_uri,
             })
+
+    if sealed_ordered_parts is not None:
+        for slot in sealed_ordered_parts:
+            if slot.get("kind") == "text":
+                content.append({"type": "input_text", "text": str(slot.get("text") or "")})
+            elif slot.get("kind") == "material_ref":
+                await _append_material_part(str(slot.get("material_id") or ""))
+    else:
+        for material_id in material_ids:
+            await _append_material_part(str(material_id))
 
     content.append({"type": "input_text", "text": responses_input_text(snapshot.get("input"))})
     return {"role": "user", "content": content}

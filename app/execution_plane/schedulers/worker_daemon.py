@@ -33,7 +33,11 @@ from app.protocol_adapters.factory import register_protocol_adapters
 from app.control_plane.catalog import RouteCatalog
 from app.execution_plane.route_resolver import RouteResolver
 from app.supabase import SupabaseBackend
-from app.v2_repository import RelayV2Repository, verify_continuation_schema_at_startup
+from app.v2_repository import (
+    RelayV2Repository,
+    verify_continuation_schema_at_startup,
+    verify_material_data_plane_schema_at_startup,
+)
 from app.utils import utcnow
 from app.observability import configure_logging, info as log_info, warning as log_warning, error as log_error, now_ms, elapsed_ms
 
@@ -86,6 +90,20 @@ class RelayWorker:
         self.errors = RawErrorRecorder(self.repo, self.storage, settings)
         self.queue = QueueScheduler(self.runtime, self.errors, self.repo, settings)
         self.worker_id = f"{settings.deployment_id}:{socket.gethostname()}-{os.getpid()}-{str(uuid4())[:8]}"
+        self.worker_role = str(getattr(settings, "worker_role", "all") or "all").strip().lower()
+        if self.worker_role not in {"all", "inference", "material"}:
+            self.worker_role = "all"
+        self.material_cpu_pool = None
+        self.material_runner = None
+        if self.worker_role in {"all", "material"}:
+            from app.materials.data_plane.task_runner import MaterialCpuPool, MaterialTaskRunner
+
+            self.material_cpu_pool = MaterialCpuPool(settings)
+            self.material_runner = MaterialTaskRunner(
+                self.repo, self.storage, settings, cpu_pool=self.material_cpu_pool
+            )
+        self._material_active_count = 0
+        self._material_wake_event = asyncio.Event()
         self._legacy = None
         self.stop_requested = asyncio.Event()
         self._wake_requested = asyncio.Event()
@@ -117,7 +135,7 @@ class RelayWorker:
 
     @property
     def lifecycle_state(self) -> str:
-        if self._busy:
+        if self._busy or self._material_active_count > 0:
             return "busy"
         if self._quiescent:
             return "quiescent"
@@ -133,17 +151,20 @@ class RelayWorker:
         )
         self._warm_session_cache_until = 0.0
         self._wake_requested.set()
+        self._material_wake_event.set()
         if was_quiescent:
             log_info(
                 logger,
                 "worker_wake_signal_received",
                 worker_id=self.worker_id,
+                worker_role=self.worker_role,
                 reason=reason,
             )
 
     def request_stop(self) -> None:
         self.stop_requested.set()
         self._wake_requested.set()
+        self._material_wake_event.set()
         if self._control_server is not None:
             self._control_server.should_exit = True
 
@@ -153,6 +174,7 @@ class RelayWorker:
         self._follow_api_enabled = False
         self._active_until = float("inf")
         self._wake_requested.set()
+        self._material_wake_event.set()
         log_error(
             logger,
             "worker_api_follow_disabled",
@@ -179,6 +201,8 @@ class RelayWorker:
                 "configuration": public_configuration_status(self.configuration_report),
                 "version": WORKER_VERSION, "build_git_sha": BUILD_GIT_SHA,
                 "worker_id": self.worker_id,
+                "worker_role": self.worker_role,
+                "material_execution_pools": sorted(settings.worker_material_pool_set),
                 "state": self.lifecycle_state,
                 "follow_api": self._follow_api_enabled,
                 "route_revision": self.route_catalog.revision,
@@ -241,32 +265,14 @@ class RelayWorker:
         await server.serve()
 
     async def close(self) -> None:
+        if self.material_cpu_pool is not None:
+            await self.material_cpu_pool.shutdown(wait=False)
         if self._legacy is not None:
             await self._legacy.close()
         await self.connection_assembly.close()
         await self.backend.close()
 
-    async def run_forever(self) -> None:
-        await verify_continuation_schema_at_startup(self.repo, role="worker", logger=logger)
-        log_info(
-            logger,
-            "worker_started",
-            worker_id=self.worker_id,
-            version=WORKER_VERSION, build_git_sha=BUILD_GIT_SHA,
-            deployment_id=settings.deployment_id,
-            execution_pools=sorted(settings.worker_pool_set),
-            route_revision=self.route_catalog.revision,
-            route_catalog_hash=self.route_catalog.catalog_hash,
-            control_plane_revision=self.control_plane.revision,
-            control_plane_status=self.control_plane.status,
-            control_plane_hash=self.control_plane.control_plane_hash,
-            route_providers=self.route_catalog.providers(),
-            connection_policy=settings.connection_availability_mode,
-            configured_connections=self.providers.registered_connections(),
-            configured_file_connections=self.file_adapters.registered_connections(),
-            follow_api=self._follow_api_enabled,
-            api_activity_grace_seconds=settings.worker_api_activity_grace_seconds,
-        )
+    async def _run_inference_loop(self) -> None:
         while not self.stop_requested.is_set():
             try:
                 verify_node_snapshot_compatibility(self.config_snapshot)
@@ -329,9 +335,136 @@ class RelayWorker:
                     )
                 except asyncio.TimeoutError:
                     pass
-        log_info(logger, "worker_drained", worker_id=self.worker_id)
+        log_info(logger, "worker_inference_loop_drained", worker_id=self.worker_id)
+
+    async def _material_worker_slot(self, slot_idx: int) -> None:
+        assert self.material_runner is not None
+        pools = sorted(settings.worker_material_pool_set)
+        slot_worker_id = f"{self.worker_id}:mat:{slot_idx}"
+        while not self.stop_requested.is_set():
+            try:
+                task = await self.repo.claim_material_task_v1(
+                    worker_id=slot_worker_id,
+                    execution_pools=pools,
+                    lease_seconds=int(settings.material_task_lease_seconds),
+                )
+                if not task:
+                    if self.material_cpu_pool is not None:
+                        await self.material_cpu_pool.maybe_reap_idle()
+                    if self._follow_api_enabled and time.monotonic() >= self._active_until:
+                        if await self._has_unfinished_pool_job():
+                            with suppress(asyncio.TimeoutError):
+                                await asyncio.wait_for(self.stop_requested.wait(), timeout=settings.worker_poll_seconds)
+                            continue
+                        if self.worker_role == "material":
+                            await self._wait_quiescent()
+                            continue
+                    self._material_wake_event.clear()
+                    wake_wait = asyncio.create_task(self._material_wake_event.wait())
+                    stop_wait = asyncio.create_task(self.stop_requested.wait())
+                    try:
+                        _done, pending = await asyncio.wait(
+                            {wake_wait, stop_wait},
+                            timeout=settings.worker_poll_seconds,
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                        for t in pending:
+                            t.cancel()
+                        if pending:
+                            await asyncio.gather(*pending, return_exceptions=True)
+                    except Exception:
+                        pass
+                    continue
+
+                self._material_active_count += 1
+                self._quiescent = False
+                try:
+                    await self.material_runner.run_claimed_task(task, worker_id=slot_worker_id)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    log_error(
+                        logger,
+                        "material_task_slot_failed",
+                        exc_info=True,
+                        worker_id=slot_worker_id,
+                        task_id=task.get("id"),
+                        task_type=task.get("task_type"),
+                        exception_type=type(exc).__name__,
+                    )
+                finally:
+                    self._material_active_count = max(0, self._material_active_count - 1)
+                    post_grace = float(getattr(settings, "worker_post_job_grace_seconds", 30.0) or 0.0)
+                    if self._follow_api_enabled and post_grace > 0.0:
+                        self._active_until = max(self._active_until, time.monotonic() + post_grace)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                log_error(
+                    logger,
+                    "material_worker_loop_error",
+                    exc_info=True,
+                    worker_id=slot_worker_id,
+                    exception_type=type(exc).__name__,
+                )
+                with suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(self.stop_requested.wait(), timeout=settings.worker_poll_seconds)
+
+    async def _run_material_task_loop(self) -> None:
+        concurrency = max(1, int(getattr(settings, "material_worker_concurrency", 2) or 2))
+        log_info(
+            logger,
+            "material_worker_loop_started",
+            worker_id=self.worker_id,
+            worker_role=self.worker_role,
+            material_execution_pools=sorted(settings.worker_material_pool_set),
+            concurrency=concurrency,
+        )
+        await asyncio.gather(*(self._material_worker_slot(idx) for idx in range(concurrency)))
+        log_info(logger, "material_worker_loop_drained", worker_id=self.worker_id)
+
+    async def run_forever(self) -> None:
+        if self.worker_role in {"all", "inference"}:
+            await verify_continuation_schema_at_startup(self.repo, role="worker", logger=logger)
+        if self.worker_role in {"all", "material"}:
+            await verify_material_data_plane_schema_at_startup(self.repo, role="worker", logger=logger)
+        log_info(
+            logger,
+            "worker_started",
+            worker_id=self.worker_id,
+            worker_role=self.worker_role,
+            version=WORKER_VERSION, build_git_sha=BUILD_GIT_SHA,
+            deployment_id=settings.deployment_id,
+            execution_pools=sorted(settings.worker_pool_set),
+            material_execution_pools=sorted(settings.worker_material_pool_set),
+            route_revision=self.route_catalog.revision,
+            route_catalog_hash=self.route_catalog.catalog_hash,
+            control_plane_revision=self.control_plane.revision,
+            control_plane_status=self.control_plane.status,
+            control_plane_hash=self.control_plane.control_plane_hash,
+            route_providers=self.route_catalog.providers(),
+            connection_policy=settings.connection_availability_mode,
+            configured_connections=self.providers.registered_connections(),
+            configured_file_connections=self.file_adapters.registered_connections(),
+            follow_api=self._follow_api_enabled,
+            api_activity_grace_seconds=settings.worker_api_activity_grace_seconds,
+        )
+        tasks = []
+        if self.worker_role in {"all", "inference"}:
+            tasks.append(self._run_inference_loop())
+        if self.worker_role in {"all", "material"}:
+            tasks.append(self._run_material_task_loop())
+        await asyncio.gather(*tasks)
+        log_info(logger, "worker_drained", worker_id=self.worker_id, worker_role=self.worker_role)
 
     async def _has_unfinished_pool_job(self) -> bool:
+        if self._busy or self._material_active_count > 0:
+            return True
+        if self.worker_role in {"all", "material"}:
+            if await self.repo.has_unfinished_material_tasks(settings.worker_material_pool_set):
+                return True
+        if self.worker_role == "material":
+            return False
         # claim_relay_job_v2() can recover an expired lease, but it intentionally
         # cannot take over a still-valid lease. This guard is therefore broader
         # than "owned by this worker": after a restart, an unfinished lease may

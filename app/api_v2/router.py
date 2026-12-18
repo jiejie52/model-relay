@@ -13,6 +13,7 @@ from pydantic import ValidationError
 
 from app.core.raw_error import raw_body_inline_fields
 from app.core.provider_binding_state import provider_binding_is_usable
+from app.materials.data_plane.parsing.integrity import ParseValidationError
 from app.materials.ingress import MaterialIngressError
 from app.materials.document_projection import DOCX, projection_authorized
 from app.observability import error as log_error, info as log_info, warning as log_warning, elapsed_ms, now_ms
@@ -22,7 +23,18 @@ from app.security import require_owner_headers, require_relay_auth
 from app.storage_paths import request_object_path_v2
 from app.supabase import SupabaseError, supabase_failure_fields
 from app.utils import json_bytes, utcnow
-from app.v2_models import ContinuationSummary, MaterialCreateJSON, MaterialResponse, RequestEnvelope, SessionCreateRequest, SessionRequestCreate, SessionResponse
+from app.v2_models import (
+    ContinuationSummary,
+    MaterialCreateJSON,
+    MaterialMaterializeRequest,
+    MaterialResponse,
+    MaterialScanRequest,
+    MaterialSliceRequest,
+    RequestEnvelope,
+    SessionCreateRequest,
+    SessionRequestCreate,
+    SessionResponse,
+)
 
 
 from app.execution_plane.services import ExecutionServices, ExecutionRequestError
@@ -62,6 +74,10 @@ def _storage(request: Request):
 
 def _inline(request: Request):
     return request.app.state.inline_executor
+
+
+def _data_plane(request: Request):
+    return request.app.state.material_data_plane
 
 
 def _dt(value: Any) -> datetime | None:
@@ -213,7 +229,7 @@ async def _request_envelope_hydrated(request: Request, row: dict[str, Any]) -> R
     return _request_envelope(row)
 
 
-async def _material_response(request: Request, row: dict[str, Any]) -> MaterialResponse:
+async def _material_response(request: Request, row: dict[str, Any], *, parse_task_id: str | None = None) -> MaterialResponse:
     repo = _repo(request)
     fallback = await repo.get_material_fallback(row["id"])
     target_connection_id = row.get("target_connection_id")
@@ -277,6 +293,12 @@ async def _material_response(request: Request, row: dict[str, Any]) -> MaterialR
         source_ref=row.get("source_ref"),
         parent_material_id=row.get("parent_material_id"),
         ordinal=row.get("ordinal"),
+        material_kind=str(row.get("material_kind") or "atomic"),
+        parse_mode=str(row.get("parse_mode") or "none"),
+        parse_status=str(row.get("parse_status") or "none"),
+        parse_task_id=parse_task_id,
+        manifest_object_id=row.get("manifest_object_id"),
+        recipe_sha256=row.get("recipe_sha256"),
         created_at=_dt(row.get("created_at")),
     )
 
@@ -336,6 +358,9 @@ async def create_material(
     provider: str | None = None
     model: str | None = None
     purpose = "inference_input"
+    parse_mode = "none"
+    parse_execution = "async"
+    parse_options: dict[str, Any] = {}
     durability_policy = _settings(request).material_default_durability_policy
     fallback_policy = _settings(request).material_default_fallback_policy
     declared_size: int | None = None
@@ -383,7 +408,12 @@ async def create_material(
                 raise ValueError("metadata must be a JSON object")
             provider = str(form.get("provider") or "") or None
             model = str(form.get("model") or "") or None
-            purpose = str(form.get("purpose") or "inference_input")
+            parse_mode = str(form.get("parse_mode") or "none").strip().lower()
+            parse_execution = str(form.get("parse_execution") or "async").strip().lower()
+            raw_parse_opts = form.get("parse_options")
+            if raw_parse_opts:
+                parse_options = json.loads(str(raw_parse_opts))
+            purpose = str(form.get("purpose") or ("source_document" if parse_mode == "structured_ir" else "inference_input"))
             legacy_target_connection_id = str(form.get("target_connection_id") or "") or None
             durability_policy = str(form.get("durability_policy") or _settings(request).material_default_durability_policy)
             fallback_policy = str(form.get("fallback_policy") or _settings(request).material_default_fallback_policy)
@@ -406,7 +436,10 @@ async def create_material(
             metadata = payload.metadata
             provider = payload.provider
             model = payload.model
-            purpose = payload.purpose
+            parse_mode = payload.parse_mode
+            parse_execution = payload.parse_execution
+            parse_options = dict(payload.parse_options or {})
+            purpose = "source_document" if (parse_mode == "structured_ir" and payload.purpose == "inference_input" and not model) else payload.purpose
             legacy_target_connection_id = payload.target_connection_id
             durability_policy = payload.durability_policy
             fallback_policy = payload.fallback_policy
@@ -496,7 +529,7 @@ async def create_material(
             duration_ms=elapsed_ms(api_started_ms),
         )
         raise HTTPException(status_code=400, detail="tenant_id and conversation_hash are required")
-    if purpose not in {"inference_input", "archive"}:
+    if purpose not in {"inference_input", "archive", "source_document"}:
         log_warning(
             logger,
             "material_request_validation_failed",
@@ -504,7 +537,7 @@ async def create_material(
             phase="purpose_validation",
             http_status=400,
             failure_class="client",
-            reason="purpose must be inference_input or archive",
+            reason="purpose must be inference_input, archive or source_document",
             purpose=purpose,
             duration_ms=elapsed_ms(api_started_ms),
         )
@@ -518,11 +551,14 @@ async def create_material(
             purpose=purpose,
             duration_ms=elapsed_ms(api_started_ms),
         )
-        raise HTTPException(status_code=400, detail="purpose must be inference_input or archive")
+        raise HTTPException(status_code=400, detail="purpose must be inference_input, archive or source_document")
+
+    if parse_mode == "structured_ir" and purpose == "inference_input":
+        purpose = "source_document"
 
     route: RouteBinding | None = None
     eligible_contracts: list[dict[str, Any]] = []
-    if purpose == "inference_input":
+    if purpose == "inference_input" and parse_mode == "none":
         if not model or not str(model).strip():
             log_warning(
                 logger,
@@ -612,6 +648,7 @@ async def create_material(
             ingress_id=ingress_id,
             purpose=purpose,
             eligible_contracts=eligible_contracts,
+            parse_mode=parse_mode,
         )
     except MaterialIngressError as exc:
         detail = exc.detail if isinstance(exc.detail, dict) else {"message": str(exc)}
@@ -689,6 +726,29 @@ async def create_material(
         )
         raise HTTPException(status_code=502, detail=str(exc)) from exc
 
+    parse_task_id: str | None = None
+    if parse_mode == "structured_ir":
+        try:
+            parse_info = await _data_plane(request).enqueue_or_run_parse(
+                material_row=row,
+                parse_execution=parse_execution,
+                parse_options=parse_options,
+            )
+            parse_task_id = parse_info.get("task_id")
+            if parse_info.get("parse_status") == "ready":
+                refreshed = await _repo(request).get_material(
+                    row["id"],
+                    tenant_id=tenant_id,
+                    conversation_hash=conversation_hash,
+                )
+                if refreshed:
+                    row = refreshed
+        except ParseValidationError as exc:
+            raise HTTPException(
+                status_code=exc.status_code,
+                detail={"source": "relay", "code": exc.code, "message": exc.message},
+            ) from exc
+
     log_info(
         logger,
         "material_upload_completed",
@@ -697,6 +757,8 @@ async def create_material(
         provider=provider,
         model=model,
         purpose=purpose,
+        parse_mode=parse_mode,
+        parse_status=row.get("parse_status"),
         route_revision=route.route_revision if route else None,
         connection_id=row.get("target_connection_id"),
         status=row.get("status"),
@@ -708,7 +770,112 @@ async def create_material(
         material_batch_id=material_batch_id,
         duration_ms=elapsed_ms(api_started_ms),
     )
-    return await _material_response(request, row)
+    return await _material_response(request, row, parse_task_id=parse_task_id)
+
+
+@router.get("/materials/tasks/{task_id}")
+async def get_material_task(
+    task_id: str,
+    request: Request,
+    owner: tuple[str, str] = Depends(require_owner_headers),
+) -> dict[str, Any]:
+    tenant_id, _conversation_hash = owner
+    try:
+        return await _data_plane(request).get_task(task_id=task_id, tenant_id=tenant_id)
+    except ParseValidationError as exc:
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail={"source": "relay", "code": exc.code, "message": exc.message},
+        ) from exc
+
+
+@router.post("/materials/materialize")
+async def materialize_materials(
+    body: MaterialMaterializeRequest,
+    request: Request,
+) -> dict[str, Any]:
+    try:
+        return await _data_plane(request).materialize(
+            tenant_id=body.tenant_id,
+            conversation_hash=body.conversation_hash,
+            recipe=body.recipe,
+            execution_mode=body.execution_mode,
+        )
+    except ParseValidationError as exc:
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail={"source": "relay", "code": exc.code, "message": exc.message},
+        ) from exc
+
+
+@router.post("/materials/scan")
+async def scan_materials(
+    body: MaterialScanRequest,
+    request: Request,
+) -> dict[str, Any]:
+    try:
+        return await _data_plane(request).scan(
+            tenant_id=body.tenant_id,
+            conversation_hash=body.conversation_hash,
+            material_ids=body.material_ids,
+            patterns=body.patterns,
+            case_sensitive=body.case_sensitive,
+            max_matches=body.max_matches,
+            context_chars=body.context_chars,
+        )
+    except ParseValidationError as exc:
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail={"source": "relay", "code": exc.code, "message": exc.message},
+        ) from exc
+
+
+@router.get("/materials/{material_id}/manifest")
+async def get_material_manifest(
+    material_id: str,
+    request: Request,
+    owner: tuple[str, str] = Depends(require_owner_headers),
+) -> dict[str, Any]:
+    tenant_id, conversation_hash = owner
+    try:
+        return await _data_plane(request).get_manifest(
+            material_id=material_id,
+            tenant_id=tenant_id,
+            conversation_hash=conversation_hash,
+        )
+    except ParseValidationError as exc:
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail={"source": "relay", "code": exc.code, "message": exc.message},
+        ) from exc
+
+
+@router.post("/materials/{material_id}/slice")
+async def slice_material(
+    material_id: str,
+    body: MaterialSliceRequest,
+    request: Request,
+    owner: tuple[str, str] = Depends(require_owner_headers),
+) -> dict[str, Any]:
+    tenant_id, conversation_hash = owner
+    try:
+        return await _data_plane(request).slice(
+            tenant_id=body.tenant_id or tenant_id,
+            conversation_hash=body.conversation_hash or conversation_hash,
+            material_id=material_id,
+            unit_ids=body.unit_ids,
+            section_ids=body.section_ids,
+            source_refs=body.source_refs,
+            start_unit_index=body.start_unit_index,
+            end_unit_index=body.end_unit_index,
+            max_bytes=body.max_bytes,
+            truncate=body.truncate,
+        )
+    except ParseValidationError as exc:
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail={"source": "relay", "code": exc.code, "message": exc.message},
+        ) from exc
 
 
 @router.get("/materials/{material_id}", response_model=MaterialResponse)

@@ -95,16 +95,29 @@ async def fetch_bytes(
         async with httpx.AsyncClient(timeout=timeout, verify=True, follow_redirects=False) as client:
             async with client.stream("GET", url, headers={"Accept": "*/*"}) as response:
                 if response.status_code < 200 or response.status_code >= 300:
-                    raw = await response.aread()
+                    err_max_bytes = 1024 * 1024
+                    err_chunks: list[bytes] = []
+                    err_total = 0
+                    async for chunk in response.aiter_bytes():
+                        remaining = err_max_bytes - err_total
+                        if remaining <= 0:
+                            break
+                        if len(chunk) > remaining:
+                            err_chunks.append(chunk[:remaining])
+                            err_total += remaining
+                            break
+                        err_chunks.append(chunk)
+                        err_total += len(chunk)
+                    raw = b"".join(err_chunks)
                     raise MaterialFetchError(
                         f"material source returned HTTP {response.status_code}: "
-                        + raw.decode("utf-8", errors="replace"),
+                        + raw.decode("utf-8", errors="replace")[:4096],
                         code="MATERIAL_SOURCE_HTTP_ERROR",
                         phase="source_http",
                         status_code=response.status_code,
                         body=raw,
                         response_headers=dict(response.headers),
-                        bytes_received=len(raw),
+                        bytes_received=err_total,
                     )
                 chunks: list[bytes] = []
                 async for chunk in response.aiter_bytes():

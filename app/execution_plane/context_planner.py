@@ -87,6 +87,14 @@ def build_context_plan(
                         "filename": row.get("filename"),
                         "content_type": row.get("content_type"),
                         "sha256": row.get("sha256"),
+                        **(
+                            {
+                                "material_kind": row.get("material_kind"),
+                                "composite_object_id": row.get("composite_object_id"),
+                            }
+                            if row.get("material_kind") == "multimodal_sequence"
+                            else {}
+                        ),
                     }
                 ),
                 "ordinal": ordinal,

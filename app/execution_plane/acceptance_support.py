@@ -91,7 +91,10 @@ def _contract_allowed_modalities(contract: dict[str, Any] | None) -> set[str]:
 def _material_supported_by_contract(content_type: Any, contract: dict[str, Any] | None) -> tuple[bool, str, set[str]]:
     allowed = _contract_allowed_modalities(contract)
     mime = str(content_type or "application/octet-stream").split(";", 1)[0].strip().lower()
-    modality = _material_modality(mime)
+    if mime == "application/vnd.relay.multimodal-sequence+json":
+        modality = "text"
+    else:
+        modality = _material_modality(mime)
     if mime == DOCX and projection_authorized(contract):
         modality = "text"
     if not allowed or modality in allowed:
@@ -308,6 +311,7 @@ async def _validate_materials_for_route(
     conversation_hash: str,
     route: RouteBinding,
     snapshot: MaterialValidationSnapshot | None = None,
+    session: dict[str, Any] | None = None,
 ) -> None:
     if not material_ids:
         return
@@ -328,6 +332,8 @@ async def _validate_materials_for_route(
             connection_id=route.connection_id,
             account_scope_hash=file_adapter.account_scope_hash,
         )
+    total_composite_visuals = 0
+    max_total_visuals = int(getattr(services.settings, "material_max_total_visuals_per_request", 128) or 128)
     for material_id in material_ids:
         material = snapshot.materials_by_id.get(str(material_id))
         if not material or material.get("status") in {
@@ -351,7 +357,84 @@ async def _validate_materials_for_route(
                 **({"filename": material.get("filename")} if isinstance(material, dict) and material.get("filename") else {}),
             })
 
+        mat_meta = material.get("metadata") if isinstance(material.get("metadata"), dict) else {}
+        mat_intent = mat_meta.get("_relay_material_intent") if isinstance(mat_meta.get("_relay_material_intent"), dict) else {}
+        mat_kind = str(material.get("material_kind") or "atomic")
+        if mat_kind == "source_document" or mat_intent.get("purpose") == "source_document":
+            raise ExecutionRequestError(
+                status_code=422,
+                detail={
+                    "code": "SOURCE_DOCUMENT_NOT_DIRECTLY_INFERABLE",
+                    "message": "source_document 材料不可直接用于模型推理，请先调用 /v2/materials/materialize 物化。",
+                    "material_id": material_id,
+                },
+            )
+
         contract = route.capability_contract if isinstance(route.capability_contract, dict) else {}
+        if mat_kind == "multimodal_sequence":
+            if session is not None:
+                placement_ver = ((session.get("metadata") or {}).get("_relay_material_placement") or {}).get("contract_version")
+                if placement_ver != "material-placement/3":
+                    raise ExecutionRequestError(
+                        status_code=409,
+                        detail={
+                            "code": "MATERIAL_PLACEMENT_UPGRADE_REQUIRED",
+                            "message": "当前 Session 使用旧版 material-placement 契约，不支持复合多模态材料，请新建 Session。",
+                            "material_id": material_id,
+                        },
+                    )
+            prof = route.protocol_profile if isinstance(route.protocol_profile, dict) else {}
+            if prof.get("supports_composite_multimodal_sequence") is not True:
+                raise ExecutionRequestError(
+                    status_code=422,
+                    detail={
+                        "code": "PROTOCOL_COMPOSITE_SEQUENCE_UNSUPPORTED",
+                        "message": "当前协议配置未认证支持复合多模态序列。",
+                        "material_id": material_id,
+                    },
+                )
+            dp_meta = mat_meta.get("_relay_material_data_plane") if isinstance(mat_meta.get("_relay_material_data_plane"), dict) else {}
+            vis_ids = [str(x) for x in (dp_meta.get("visual_material_ids") or ()) if str(x)]
+            total_composite_visuals += len(vis_ids)
+            if total_composite_visuals > max_total_visuals:
+                raise ExecutionRequestError(
+                    status_code=422,
+                    detail={
+                        "code": "MATERIAL_VISUAL_LIMIT_EXCEEDED",
+                        "message": f"请求引用的衍生视觉子材料总数超过上限 ({max_total_visuals})。",
+                        "material_id": material_id,
+                    },
+                )
+            if vis_ids:
+                vis_ok, vis_mod, vis_allowed = _material_supported_by_contract("image/png", contract)
+                if not vis_ok:
+                    raise ExecutionRequestError(
+                        status_code=409,
+                        detail=build_material_modality_error_detail(
+                            model=route.model,
+                            content_type="image/png",
+                            modality=vis_mod,
+                            allowed_modalities=vis_allowed,
+                            filename=str(material.get("filename") or "") or None,
+                            material_id=material_id,
+                        ),
+                    )
+            supported, modality, allowed_modalities = _material_supported_by_contract("text/plain", contract)
+            if not supported:
+                raise ExecutionRequestError(
+                    status_code=409,
+                    detail=build_material_modality_error_detail(
+                        model=route.model,
+                        content_type="text/plain",
+                        modality=modality,
+                        allowed_modalities=allowed_modalities,
+                        filename=str(material.get("filename") or "") or None,
+                        material_id=material_id,
+                    ),
+                )
+            if material.get("composite_object_id") or snapshot.fallbacks_by_id.get(str(material_id)):
+                continue
+
         supported, modality, allowed_modalities = _material_supported_by_contract(
             material.get("content_type"), contract
         )

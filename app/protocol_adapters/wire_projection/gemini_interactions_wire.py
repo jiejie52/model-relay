@@ -54,6 +54,7 @@ def project_gemini_interactions_payload(
         snapshot,
         material_ids=context.material_ids or [],
         material_bindings=context.material_bindings or [],
+        sealed_ordered_parts=getattr(context, "sealed_ordered_parts", None),
     )
 
     # 2. Resolve model name

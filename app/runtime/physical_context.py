@@ -66,6 +66,7 @@ class PhysicalContextProjector:
             state.snapshot,
             material_ids=state.material_ids,
             material_bindings=state.material_bindings,
+            sealed_ordered_parts=getattr(state, "sealed_ordered_parts", None),
         )
         contents = project_history_contents(state.history) + [current]
         full_payload: dict[str, Any] = {"contents": contents}
@@ -89,6 +90,7 @@ class PhysicalContextProjector:
             snapshot=state.snapshot, session=state.session, history=state.history,
             material_ids=state.material_ids, material_bindings=state.material_bindings,
             continuation_execution_binding=state.continuation_binding,
+            sealed_ordered_parts=getattr(state, "sealed_ordered_parts", None),
         )
         with wire_context(state.wire):
             payload, current = project_gemini_interactions_payload(context)
@@ -113,6 +115,7 @@ class PhysicalContextProjector:
             materials=resolver,
             tenant_id=state.request_row["tenant_id"],
             conversation_hash=state.request_row["conversation_hash"],
+            sealed_ordered_parts=getattr(state, "sealed_ordered_parts", None),
         )
         state._responses_current_user_item = current
 
@@ -204,6 +207,7 @@ class PhysicalContextProjector:
                 cache_material_projection=state.cache_material_projection,
                 placement_session=state.plan.session_record,
                 placement_history=state.plan.history,
+                sealed_ordered_parts=getattr(state, "sealed_ordered_parts", None),
             )
             log_info(
                 logger,

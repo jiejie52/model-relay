@@ -189,6 +189,67 @@ class ChatCompletionsV2Adapter:
         )
 
     async def _user_content(self, context: SealedDispatchBundle, query: str) -> str | list[dict[str, Any]]:
+        sealed_parts = getattr(context, "sealed_ordered_parts", None)
+        if sealed_parts is not None:
+            contract = context.snapshot.get("capability_contract")
+            allowed_modalities = (
+                {str(x).strip().lower() for x in (contract.get("input_modalities") or []) if str(x).strip()}
+                if isinstance(contract, dict)
+                else set()
+            )
+            by_id = {str(b.get("material_id")): b for b in context.material_bindings}
+            out_parts: list[dict[str, Any]] = []
+            has_media = False
+            for slot in sealed_parts:
+                if slot.get("kind") == "text":
+                    out_parts.append({"type": "text", "text": str(slot.get("text") or "")})
+                elif slot.get("kind") == "material_ref":
+                    material_id = str(slot.get("material_id") or "")
+                    binding = by_id.get(material_id, {})
+                    resolved = await self.materials.resolve_frozen(
+                        binding,
+                        tenant_id=context.tenant_id,
+                        conversation_hash=context.conversation_hash,
+                        with_bytes=not bool(binding.get("projection_object_id")),
+                    )
+                    raw_mime = str(resolved.material.get("content_type") or "application/octet-stream")
+                    mime = raw_mime.split(";", 1)[0].strip().lower()
+                    filename = str(resolved.material.get("filename") or material_id)
+                    projected = (
+                        await self.materials.read_bound_text(
+                            binding, tenant_id=context.tenant_id, conversation_hash=context.conversation_hash
+                        )
+                        if binding.get("projection_object_id")
+                        else None
+                    )
+                    if projected is not None:
+                        mime = "text/plain"
+                    if mime.startswith("text/") or mime in {
+                        "application/json",
+                        "application/xml",
+                        "application/yaml",
+                        "application/x-yaml",
+                    }:
+                        data = projected if projected is not None else resolved.data or b""
+                        begin, end = source_markers(material_id, filename, upgraded=normalization_active())
+                        out_parts.append({"type": "text", "text": f"{begin}\n{data.decode('utf-8', errors='strict')}\n{end}"})
+                    elif mime.startswith("image/"):
+                        if allowed_modalities and "image" not in allowed_modalities:
+                            raise ProviderRequestError("MATERIAL_MODALITY_UNSUPPORTED", f"Model does not allow image ({filename})")
+                        data = resolved.data or b""
+                        if not data:
+                            raise ProviderRequestError("MATERIAL_BINDING_INVALID", f"Image payload empty for {material_id}")
+                        encoded = base64.b64encode(data).decode("ascii")
+                        has_media = True
+                        out_parts.append({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{encoded}"}})
+                    else:
+                        raise ProviderRequestError("MATERIAL_REPRESENTATION_UNSUPPORTED", f"Unsupported material type {mime}")
+            if not has_media:
+                text_body = "\n\n".join(str(p.get("text") or "") for p in out_parts if p.get("text"))
+                return f"{text_body}\n\n{query}" if text_body else query
+            out_parts.append({"type": "text", "text": query})
+            return out_parts
+
         if not context.material_ids:
             return query
         contract = context.snapshot.get("capability_contract")

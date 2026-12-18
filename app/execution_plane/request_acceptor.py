@@ -437,6 +437,7 @@ class RequestAcceptor:
                 conversation_hash=conversation_hash,
                 route=session_route,
                 snapshot=material_snapshot,
+                session=session,
             )
 
         material_hashes: dict[str, str] = {}
@@ -659,7 +660,7 @@ class RequestAcceptor:
                 base_snapshot["instructions"] = fallback_instructions
 
         if placement_plan is not None:
-            base_snapshot["placement_contract_version"] = "material-placement/2"
+            base_snapshot["placement_contract_version"] = placement_plan.get("contract_version") or "material-placement/2"
             base_snapshot["material_placement_plan"] = placement_plan
             base_snapshot["historical_material_safety_seconds"] = settings.historical_material_safety_seconds
         try:

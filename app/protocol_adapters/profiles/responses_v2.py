@@ -56,6 +56,7 @@ class ResponsesV2Adapter:
                 materials=self.materials,
                 tenant_id=context.tenant_id,
                 conversation_hash=context.conversation_hash,
+                sealed_ordered_parts=getattr(context, "sealed_ordered_parts", None),
             )
             physical = context.provider_physical_plan if isinstance(context.provider_physical_plan, dict) else {}
             if physical.get("current_user_hash") and stable_hash(current_user_item) != physical["current_user_hash"]:
@@ -246,6 +247,21 @@ class ResponsesV2Adapter:
         )
 
     async def _material_prefix(self, context: SealedDispatchBundle) -> list[Any]:
+        sealed_parts = getattr(context, "sealed_ordered_parts", None)
+        if sealed_parts is not None:
+            from app.protocol_adapters.wire_projection.responses_wire import project_responses_current_user_item
+
+            built = await project_responses_current_user_item(
+                context.snapshot,
+                material_ids=context.material_ids,
+                material_bindings=context.material_bindings,
+                materials=self.materials,
+                tenant_id=context.tenant_id,
+                conversation_hash=context.conversation_hash,
+                sealed_ordered_parts=sealed_parts,
+            )
+            seq_content = list(built.get("content") or ())[:-1]
+            return [{"role": "user", "content": seq_content}] if seq_content else []
         items: list[Any] = []
         by_id = {str(x.get("material_id")): x for x in context.material_bindings}
         for material_id in context.material_ids:

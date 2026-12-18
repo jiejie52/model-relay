@@ -20,9 +20,12 @@ from app.control_plane.governance.thinking_mappings import (
 from app.control_plane.governance.v2_import import DeclarationError, parse_v2_declarations
 from app.core.idempotency import stable_hash
 from app.protocol_adapters.profiles.claude_messages import default_claude_max_output_tokens
-from app.protocol_adapters.wire_projection.history_capabilities import history_material_capability
+from app.protocol_adapters.wire_projection.history_capabilities import (
+    composite_sequence_capability,
+    history_material_capability,
+)
 
-COMPILER_VERSION = "relay-excel/10.18.0"
+COMPILER_VERSION = "relay-excel/11.0.0"
 PROTOCOL_OPTIONAL = ("续接指令布局", "托管工具", "要求原生约束证据")
 
 _AUTH_PROTOCOLS = {
@@ -250,6 +253,7 @@ def _parse_protocols(rows):
                 "revision": COMPILER_VERSION,
                 "protocol": protocol,
                 **history_material_capability(protocol),
+                **composite_sequence_capability(protocol),
                 "cache": {},
                 "continuation": (
                     {

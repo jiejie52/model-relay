@@ -10,6 +10,8 @@ from app.immutable import freeze_json, thaw_json
 from app.core.idempotency import stable_hash
 
 PLACEMENT_V2 = "material-placement/2"
+PLACEMENT_V3 = "material-placement/3"
+SUPPORTED_PLACEMENT_CONTRACTS = {PLACEMENT_V2, PLACEMENT_V3}
 
 
 class MaterialPlacementError(ValueError):
@@ -75,6 +77,7 @@ def is_material_part(
     is_responses: bool = False,
     index: int = 0,
     total_parts: int = 0,
+    is_composite_turn: bool = False,
 ) -> bool:
     """Return whether a native user content part represents an attached Material."""
     if not isinstance(part, dict):
@@ -85,7 +88,7 @@ def is_material_part(
             return False
         if ptype in {"input_file", "input_image"}:
             return True
-        if ptype == "input_text":
+        if ptype == "input_text" and not is_composite_turn:
             # In material-placement/2 Responses layout, material items precede the trailing user prompt.
             return index < max(0, total_parts - 1)
         return False
@@ -145,10 +148,18 @@ def verify_occurrences(*, session, history, ledger, kinds):
     flattened = [o for turn in history for o in (turn.get("material_occurrences") or [])]
     if list(ledger) != flattened:
         raise MaterialPlacementError("HISTORY_MATERIAL_OCCURRENCE_CORRUPTED")
+    turns_with_composite = {
+        occ.get("history_entry_index")
+        for occ in ledger
+        if isinstance(occ, dict) and occ.get("logical_parent_material_id")
+    }
     for occ in ledger:
         try:
-            index, part_index = occ["history_entry_index"], occ["part_index"]
-            if (type(index) is not int or type(part_index) is not int or index < 0 or part_index < 0
+            index = occ["history_entry_index"]
+            part_index = occ["part_index"]
+            wire_part_index = occ.get("wire_part_index", part_index)
+            if (type(index) is not int or type(part_index) is not int or type(wire_part_index) is not int
+                    or index < 0 or part_index < 0 or wire_part_index < 0
                     or any(occ.get(k) != v for k, v in identity.items())
                     or occ["history_version"] != index + 1 or occ["user_content_index"] != 2 * index
                     or occ["source_request_id"] != str(history[index]["request_id"])
@@ -166,10 +177,17 @@ def verify_occurrences(*, session, history, ledger, kinds):
                     or binding.get("account_scope_hash") != identity["account_scope_id"]):
                 raise ValueError("binding identity")
             parts, is_resp = transport_user_parts(history[index]["transport_history"])
-            part = parts[part_index]
-            if not is_material_part(part, kinds, is_responses=is_resp, index=part_index, total_parts=len(parts)) or stable_hash(part) != occ["part_digest"]:
+            part = parts[wire_part_index]
+            if not is_material_part(
+                part,
+                kinds,
+                is_responses=is_resp,
+                index=wire_part_index,
+                total_parts=len(parts),
+                is_composite_turn=index in turns_with_composite,
+            ) or stable_hash(part) != occ["part_digest"]:
                 raise ValueError("part")
-            position = (index, part_index)
+            position = (index, wire_part_index)
             if position in occupied:
                 raise ValueError("duplicate position")
             occupied.add(position)
@@ -183,7 +201,14 @@ def verify_occurrences(*, session, history, ledger, kinds):
         parts, is_resp = transport_user_parts(turn["transport_history"])
         total = len(parts)
         for j, part in enumerate(parts):
-            if is_material_part(part, kinds, is_responses=is_resp, index=j, total_parts=total):
+            if is_material_part(
+                part,
+                kinds,
+                is_responses=is_resp,
+                index=j,
+                total_parts=total,
+                is_composite_turn=i in turns_with_composite,
+            ):
                 expected.add((i, j))
     if occupied != expected:
         raise MaterialPlacementError("HISTORY_MATERIAL_OCCURRENCE_CORRUPTED")
@@ -191,7 +216,7 @@ def verify_occurrences(*, session, history, ledger, kinds):
 
 
 def verify_placement(plan, *, session, history):
-    if not isinstance(plan, dict) or plan.get("contract_version") != PLACEMENT_V2:
+    if not isinstance(plan, dict) or plan.get("contract_version") not in SUPPORTED_PLACEMENT_CONTRACTS:
         raise MaterialPlacementError("MATERIAL_PLACEMENT_CONTRACT_INVALID")
     profile = (session.get("metadata") or {}).get("_relay_route", {}).get("protocol_profile") or {}
     if (profile.get("supports_native_history_material_reuse") is not True
@@ -212,7 +237,7 @@ def verify_placement(plan, *, session, history):
             or not 30 <= plan["binding_safety_seconds"] <= 3600):
         raise MaterialPlacementError("MATERIAL_PLACEMENT_CONTRACT_INVALID")
     explicit = plan["current_explicit_material_ids"]
-    inherited = {o["material_id"] for o in verified}
+    inherited = {o.get("logical_parent_material_id") or o["material_id"] for o in verified}
     context_policy = plan.get("context_policy", "conversation")
     if context_policy not in {"conversation", "explicit", "session_materials_only"}:
         raise MaterialPlacementError("MATERIAL_PLACEMENT_CONTRACT_INVALID")
@@ -240,12 +265,13 @@ def placement_summary(plan):
         "current_bound_material_count": len(plan["current_effective_material_ids"])}
 
 def material_identity(snapshot):
-    if snapshot.get("placement_contract_version") != PLACEMENT_V2:
+    version = snapshot.get("placement_contract_version")
+    if version not in SUPPORTED_PLACEMENT_CONTRACTS:
         raise ValueError("Unknown material placement identity version")
     plan = snapshot.get("material_placement_plan") or {}
-    if plan.get("contract_version") != PLACEMENT_V2:
+    if plan.get("contract_version") != version:
         raise ValueError("Missing frozen material placement plan")
-    return {"placement_contract_version": PLACEMENT_V2,
+    return {"placement_contract_version": version,
         "expected_history_version": snapshot.get("history_version"),
         "session_manifest_hash": plan["manifest_hash"],
         "explicit_material_ids": snapshot.get("material_ids") or []}

@@ -401,6 +401,7 @@ class GeminiNativeAdapter:
             context.snapshot,
             material_ids=context.material_ids,
             material_bindings=context.material_bindings,
+            sealed_ordered_parts=getattr(context, "sealed_ordered_parts", None),
         )
         if binding.get("mechanism") == "stateful_resource":
             handle = validate_cached_content_handle(binding.get("provider_handle"))

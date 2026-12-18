@@ -11,13 +11,14 @@ def dispatch_input_digest(*, snapshot, session, history, material_ids, material_
                           tenant_id, conversation_hash, request_id, session_id, context_plan,
                           cache_execution_binding, execution_fence, provider_physical_plan, affinity_headers,
                           connection_spec_hash=None,account_scope_id=None, material_occurrences=None, historical_bindings=None,
-                          continuation_execution_binding=None):
+                          continuation_execution_binding=None, sealed_ordered_parts=None):
     spec,scope=frozen_connection_fields(snapshot,(session.get('metadata') or {}).get('_relay_route'))
     if connection_spec_hash is not None and connection_spec_hash!=spec or account_scope_id is not None and account_scope_id!=scope:
         raise ValueError('Dispatch identity differs from frozen snapshot')
     return stable_hash({**({'connection_spec_hash':spec,'account_scope_id':scope} if spec else {}),"schema_version": "relay-prepared-execution/2",
         **({"material_occurrences": material_occurrences, "historical_bindings": historical_bindings}
            if snapshot.get("placement_contract_version") is not None else {}),
+        **({"sealed_ordered_parts": sealed_ordered_parts} if sealed_ordered_parts is not None else {}),
         "snapshot": {k: v for k, v in snapshot.items() if k not in ("_relay_cache_execution", "_relay_continuation_execution")},
         "session": session, "history": history, "material_ids": material_ids,
         "material_bindings": material_bindings, "tenant_id": tenant_id,
@@ -48,6 +49,7 @@ class SealedDispatchBundle:
     affinity_headers: dict[str, str] = field(default_factory=dict)
     material_occurrences: list = field(default_factory=list, kw_only=True)
     historical_bindings: list = field(default_factory=list, kw_only=True)
+    sealed_ordered_parts: list[dict[str, Any]] | None = field(default=None, kw_only=True)
     connection_spec_hash: str = field(default='',kw_only=True)
     account_scope_id: str = field(default='',kw_only=True)
 
@@ -58,7 +60,7 @@ class SealedDispatchBundle:
             raise ValueError('Sealed bundle connection identity mismatch')
         object.__setattr__(self,'connection_spec_hash',spec)
         object.__setattr__(self,'account_scope_id',scope)
-        for name in ("snapshot", "session", "history", "material_ids", "material_bindings", "context_plan", "cache_execution_binding", "continuation_execution_binding", "execution_fence", "provider_physical_plan", "affinity_headers", "material_occurrences", "historical_bindings"):
+        for name in ("snapshot", "session", "history", "material_ids", "material_bindings", "context_plan", "cache_execution_binding", "continuation_execution_binding", "execution_fence", "provider_physical_plan", "affinity_headers", "material_occurrences", "historical_bindings", "sealed_ordered_parts"):
             object.__setattr__(self, name, freeze_json(getattr(self, name)))
 
     @property
@@ -92,7 +94,7 @@ class SealedDispatchBundle:
             "snapshot", "session", "history", "material_ids", "material_bindings", "tenant_id",
             "conversation_hash", "request_id", "session_id", "context_plan", "cache_execution_binding",
             "continuation_execution_binding",
-            "execution_fence", "provider_physical_plan", "affinity_headers","connection_spec_hash","account_scope_id", "material_occurrences", "historical_bindings")})
+            "execution_fence", "provider_physical_plan", "affinity_headers","connection_spec_hash","account_scope_id", "material_occurrences", "historical_bindings", "sealed_ordered_parts")})
         if actual != self.seal_hash:
             raise ExecutionConflictError("Sealed adapter inputs do not match the atomic dispatch digest")
         return True
@@ -148,6 +150,9 @@ class RuntimeState:
     historical_pinned_bindings: list = field(default_factory=list)
     projected_material_occurrences: list = field(default_factory=list)
     continuation_intent_plan: Any = None
+    composite_expansion: dict[str, Any] | None = None
+    expanded_bind_material_ids: list | None = None
+    sealed_ordered_parts: list[dict[str, Any]] | None = None
     continuation_binding: Any = None
     continuation_anchor: Any = None
     pinned_anchor_id: Any = None

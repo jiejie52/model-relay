@@ -15,7 +15,11 @@ from app.config import get_settings
 from app.control_plane.definitions import ModelControlPlane
 from app.control_plane.snapshot import get_active_config_snapshot, verify_node_snapshot_compatibility
 from app.models import CancelResponse, JobStatusResponse, JobSubmitRequest, JobSubmitResponse
-from app.v2_repository import RelayV2Repository, verify_continuation_schema_at_startup
+from app.v2_repository import (
+    RelayV2Repository,
+    verify_continuation_schema_at_startup,
+    verify_material_data_plane_schema_at_startup,
+)
 from app.security import require_owner_headers, require_relay_auth
 from app.storage_paths import job_object_path, session_material_prefix_path
 from app.supabase import SupabaseBackend, SupabaseError
@@ -180,6 +184,15 @@ async def lifespan(_: FastAPI):
     )
     raw_errors = RawErrorRecorder(repo, storage_registry, settings)
     inline_executor = InlineScheduler(runtime, raw_errors, repo, settings)
+    from app.materials.data_plane.service import MaterialDataPlaneService
+
+    wake_notifier = WorkerWakeNotifier()
+    material_data_plane = MaterialDataPlaneService(
+        repo,
+        storage_registry,
+        settings,
+        http_client=getattr(wake_notifier, "_client", None),
+    )
 
     app.state.settings = settings
     app.state.v2_repo = repo
@@ -201,8 +214,10 @@ async def lifespan(_: FastAPI):
     app.state.cache_orchestrator = cache_orchestrator
     app.state.raw_error_recorder = raw_errors
     app.state.inline_executor = inline_executor
-    app.state.worker_wake_notifier = WorkerWakeNotifier()
+    app.state.material_data_plane = material_data_plane
+    app.state.worker_wake_notifier = wake_notifier
     await verify_continuation_schema_at_startup(repo, role="api", logger=logger)
+    await verify_material_data_plane_schema_at_startup(repo, role="api", logger=logger)
     log_info(
         logger,
         "api_started",
@@ -227,6 +242,9 @@ async def lifespan(_: FastAPI):
         yield
     finally:
         log_info(logger, "api_stopping", deployment_id=settings.deployment_id)
+        dp = getattr(app.state, "material_data_plane", None)
+        if dp is not None:
+            await dp.shutdown()
         notifier = getattr(app.state, "worker_wake_notifier", None)
         if notifier is not None:
             await notifier.close()

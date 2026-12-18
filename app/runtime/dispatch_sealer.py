@@ -127,6 +127,9 @@ class AtomicDispatchSealer:
         if state.snapshot.get("placement_contract_version") is not None:
             inputs.update(material_occurrences=state.projected_material_occurrences,
                 historical_bindings=state.historical_pinned_bindings)
+        sealed_parts = getattr(state, "sealed_ordered_parts", None)
+        if sealed_parts is not None:
+            inputs["sealed_ordered_parts"] = sealed_parts
         prepared_payload_hash = dispatch_input_digest(**inputs)
 
         if state.is_v3:
@@ -149,16 +152,27 @@ class AtomicDispatchSealer:
                     "Cache execution binding was rejected by the Request execution fence",
                 )
 
-            has_placement = state.snapshot.get("placement_contract_version") is not None
+            placement_version = state.snapshot.get("placement_contract_version")
+            has_placement = placement_version is not None
             sealed_continuation = (
                 (state.snapshot.get("continuation_intent_plan") or {}).get("schema_version") == "relay-continuation-plan/2"
                 and isinstance(continuation_binding_data, dict)
                 and continuation_binding_data.get("effective_mode") in {"stateless_full_replay", "stateful_root_init", "stateful_anchor_delta"}
             )
             if sealed_continuation:
-                seal_method = self.repo.seal_continuation_context_v91
+                seal_method = (
+                    self.repo.seal_continuation_context_v110
+                    if placement_version == "material-placement/3"
+                    else self.repo.seal_continuation_context_v91
+                )
+            elif has_placement:
+                seal_method = (
+                    self.repo.seal_materials_and_dispatch_v110
+                    if placement_version == "material-placement/3"
+                    else self.repo.seal_materials_and_dispatch_v89
+                )
             else:
-                seal_method = self.repo.seal_materials_and_dispatch_v89 if has_placement else self.repo.seal_cache_and_dispatch_v3
+                seal_method = self.repo.seal_cache_and_dispatch_v3
             anchor_safety_seconds = int(
                 ((state.snapshot.get("continuation_intent_plan") or {}).get("topology") or {}).get(
                     "anchor_safety_margin_seconds"

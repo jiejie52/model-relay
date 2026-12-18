@@ -65,9 +65,17 @@ def _expected_dispatch_object_reads(state) -> dict[str, int]:
     if cache is None or not cache.bytes_by_object_id:
         return {}
     by_id = {str(b.get("material_id")): b for b in state.sealed_bundle.material_bindings}
+    sealed_parts = getattr(state.sealed_bundle, "sealed_ordered_parts", None)
+    if sealed_parts is not None:
+        target_ids = [
+            str(slot["material_id"])
+            for slot in sealed_parts
+            if isinstance(slot, dict) and slot.get("kind") == "material_ref" and slot.get("material_id")
+        ]
+    else:
+        target_ids = [str(material_id) for material_id in state.sealed_bundle.material_ids]
     counts: dict[str, int] = {}
-    for material_id in state.sealed_bundle.material_ids:
-        mid = str(material_id)
+    for mid in target_ids:
         binding = by_id.get(mid) or {}
         meta = binding.get("metadata") if isinstance(binding.get("metadata"), dict) else {}
         proj_oid = binding.get("projection_object_id")

@@ -148,7 +148,12 @@ class SessionManager:
         if material_transport:
             session_metadata["_relay_material_transport"] = {"version": "supply-material-transport/1", **material_transport}
         if settings.material_placement_mode != "legacy_v1":
-            session_metadata["_relay_material_placement"] = {"contract_version": "material-placement/2"}
+            prof = route.protocol_profile if isinstance(route.protocol_profile, dict) else {}
+            supported_versions = prof.get("supported_material_placement_versions") or ()
+            if prof.get("supports_composite_multimodal_sequence") is True and "material-placement/3" in supported_versions:
+                session_metadata["_relay_material_placement"] = {"contract_version": "material-placement/3"}
+            else:
+                session_metadata["_relay_material_placement"] = {"contract_version": "material-placement/2"}
         context = context_settings(body.context_policy)
         session_metadata["_relay_cache_v66"] = context
         if route_group:

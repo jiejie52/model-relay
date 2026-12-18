@@ -288,6 +288,58 @@ class ClaudeMessagesV2Adapter:
     async def _user_content(self, context: SealedDispatchBundle) -> list[dict[str, Any]]:
         parts: list[dict[str, Any]] = []
         allowed_modalities = self._allowed_modalities(context.snapshot)
+        sealed_parts = getattr(context, "sealed_ordered_parts", None)
+        if sealed_parts is not None:
+            by_id = {str(b.get("material_id")): b for b in context.material_bindings}
+            for slot in sealed_parts:
+                if slot.get("kind") == "text":
+                    if allowed_modalities is not None and "text" not in allowed_modalities:
+                        raise ProviderRequestError("MATERIAL_MODALITY_UNSUPPORTED", "Current model does not accept text input")
+                    parts.append({"type": "text", "text": str(slot.get("text") or "")})
+                elif slot.get("kind") == "material_ref":
+                    material_id = str(slot.get("material_id") or "")
+                    binding = by_id.get(material_id, {})
+                    resolved = await self.materials.resolve_frozen(
+                        binding,
+                        tenant_id=context.tenant_id,
+                        conversation_hash=context.conversation_hash,
+                        with_bytes=not bool(binding.get("projection_object_id")),
+                    )
+                    data = resolved.data or b""
+                    mime = str(resolved.material.get("content_type") or "application/octet-stream").split(";", 1)[0].strip().lower()
+                    filename = str(resolved.material.get("filename") or material_id)
+                    projected = await self.materials.read_bound_text(
+                        binding,
+                        tenant_id=context.tenant_id,
+                        conversation_hash=context.conversation_hash,
+                    ) if binding.get("projection_object_id") else None
+                    if projected is not None:
+                        data, mime = projected, "text/plain"
+                    if mime.startswith("text/") or mime in {"application/json", "application/xml", "application/yaml", "application/x-yaml"}:
+                        begin, end = source_markers(material_id, filename, upgraded=normalization_active())
+                        parts.append({"type": "text", "text": f"{begin}\n{data.decode('utf-8', errors='strict')}\n{end}"})
+                        continue
+                    binary_spec = self._binary_material_spec(mime)
+                    if binary_spec is None:
+                        raise ProviderRequestError("MATERIAL_REPRESENTATION_UNSUPPORTED", f"Unsupported material type {mime}")
+                    modality, block_type, media_type = binary_spec
+                    if allowed_modalities is not None and modality not in allowed_modalities:
+                        raise ProviderRequestError("MATERIAL_MODALITY_UNSUPPORTED", f"Model does not allow {modality}")
+                    parts.append(
+                        {
+                            "type": block_type,
+                            "source": {
+                                "type": "base64",
+                                "media_type": media_type,
+                                "data": base64.b64encode(data).decode("ascii"),
+                            },
+                        }
+                    )
+            value = context.snapshot.get("input")
+            query = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+            parts.append({"type": "text", "text": query})
+            return parts
+
         for material_id in context.material_ids:
             binding = next((b for b in context.material_bindings if str(b.get("material_id")) == material_id), {})
             if context.snapshot.get("schema_version") == "relay-request/2.4":

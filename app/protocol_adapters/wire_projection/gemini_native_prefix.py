@@ -10,12 +10,17 @@ PROJECTOR = "gemini-physical-projector/10"
 
 
 def build_native_prefix_plan(*, snapshot, session, history, material_ids, material_bindings, context_plan,
-                             placement_session=None, placement_history=None):
+                             placement_session=None, placement_history=None, sealed_ordered_parts=None):
     placement = verify_placement(snapshot["material_placement_plan"],
         session=placement_session if placement_session is not None else session,
         history=placement_history if placement_history is not None else history)
     native = project_history_contents(history)
-    current = project_current_user_content(snapshot, material_ids=material_ids, material_bindings=material_bindings)
+    current = project_current_user_content(
+        snapshot,
+        material_ids=material_ids,
+        material_bindings=material_bindings,
+        sealed_ordered_parts=sealed_ordered_parts,
+    )
     system = project_system_instruction(snapshot)
     if system is None and session.get("frozen_instructions"):
         system = {"parts": [{"text": str(session["frozen_instructions"])}]}

@@ -379,6 +379,7 @@ class ResultCommitter:
                 fence_owner=fence.owner,
                 fence_epoch=fence.epoch,
                 **({"material_occurrences": committed_occurrences} if snapshot.get("placement_contract_version") is not None else {}),
+                **({"placement_contract_version": snapshot.get("placement_contract_version")} if snapshot.get("placement_contract_version") is not None else {}),
                 **({"continuation_anchor": continuation_anchor} if continuation_anchor is not None else {}),
             )
         else:

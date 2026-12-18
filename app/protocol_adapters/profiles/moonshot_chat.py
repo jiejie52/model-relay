@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import json
 from typing import Any
 
@@ -198,6 +199,82 @@ class MoonshotChatAdapter:
     async def _material_parts(
         self, context: SealedDispatchBundle
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        sealed_parts = getattr(context, "sealed_ordered_parts", None)
+        if sealed_parts is not None:
+            interleaved_parts: list[dict[str, Any]] = []
+            by_id = {str(x.get("material_id")): x for x in context.material_bindings}
+            for slot in sealed_parts:
+                skind = slot.get("kind")
+                if skind == "text":
+                    interleaved_parts.append({"type": "text", "text": str(slot.get("text") or "")})
+                    continue
+                if skind != "material_ref":
+                    continue
+                material_id = str(slot.get("material_id") or "")
+                binding = by_id.get(material_id)
+                if not binding:
+                    raise ProviderRequestError(
+                        "MATERIAL_BINDING_MISSING",
+                        f"Frozen Kimi binding missing for {material_id}",
+                    )
+                filename = str(binding.get("filename") or material_id)
+                purpose = str(binding.get("purpose") or "")
+                uri = str(binding.get("external_uri") or "")
+                mime = str(binding.get("content_type") or slot.get("content_type") or "image/png").split(";", 1)[0].strip().lower()
+                if uri.startswith("ms://"):
+                    if purpose == "video":
+                        interleaved_parts.append({"type": "video_url", "video_url": {"url": uri}})
+                    else:
+                        interleaved_parts.append({"type": "image_url", "image_url": {"url": uri}})
+                elif mime.startswith("image/"):
+                    resolved = await self.materials.resolve_frozen(
+                        binding,
+                        tenant_id=context.tenant_id,
+                        conversation_hash=context.conversation_hash,
+                        with_bytes=True,
+                    )
+                    data = resolved.data or b""
+                    if not data:
+                        raise ProviderRequestError(
+                            "MATERIAL_BINDING_INVALID",
+                            f"Kimi visual payload empty for {filename}",
+                        )
+                    encoded = base64.b64encode(data).decode("ascii")
+                    interleaved_parts.append({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{encoded}"}})
+                elif mime.startswith("text/") or binding.get("projection_object_id") or purpose == "file-extract":
+                    if binding.get("projection_object_id"):
+                        raw = await self.materials.read_bound_text(
+                            binding,
+                            tenant_id=context.tenant_id,
+                            conversation_hash=context.conversation_hash,
+                        )
+                    elif purpose == "file-extract":
+                        metadata = binding.get("metadata") if isinstance(binding.get("metadata"), dict) else {}
+                        ext_oid = metadata.get("extraction_object_id")
+                        resolved = await self.materials.resolve_frozen(
+                            {**binding, "object_id": ext_oid, "content_sha256": metadata.get("extraction_sha256")},
+                            tenant_id=context.tenant_id,
+                            conversation_hash=context.conversation_hash,
+                            with_bytes=True,
+                        )
+                        raw = resolved.data or b""
+                    else:
+                        resolved = await self.materials.resolve_frozen(
+                            binding,
+                            tenant_id=context.tenant_id,
+                            conversation_hash=context.conversation_hash,
+                            with_bytes=True,
+                        )
+                        raw = resolved.data or b""
+                    begin, end = source_markers(material_id, filename, upgraded=normalization_active())
+                    interleaved_parts.append({"type": "text", "text": f"{begin}\n{raw.decode('utf-8', errors='replace')}\n{end}"})
+                else:
+                    raise ProviderRequestError(
+                        "MATERIAL_REPRESENTATION_UNSUPPORTED",
+                        f"Unsupported Kimi composite part {mime} for {filename}",
+                    )
+            return [], interleaved_parts
+
         system_messages: list[dict[str, Any]] = []
         visual_parts: list[dict[str, Any]] = []
         by_id = {str(x.get("material_id")): x for x in context.material_bindings}

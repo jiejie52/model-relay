@@ -188,7 +188,9 @@ class MaterialResolver:
     async def prefetch_for_dispatch(self, state: Any) -> None:
         """Prefetch object metadata and bin-packed Storage bytes before AtomicDispatchSeal."""
         cache = _ACTIVE_IO_CACHE.get()
-        material_ids = [str(mid) for mid in (getattr(state, "material_ids", None) or ()) if str(mid)]
+        expanded = getattr(state, "expanded_bind_material_ids", None)
+        raw_ids = expanded if expanded is not None else getattr(state, "material_ids", None)
+        material_ids = [str(mid) for mid in (raw_ids or ()) if str(mid)]
         if cache is None or not material_ids:
             return
         from app.protocol_adapters.base import ProviderRequestError
@@ -328,7 +330,16 @@ class MaterialResolver:
             getattr(self.settings, "material_prefetch_max_total_bytes", 64 * 1024 * 1024)
             or 64 * 1024 * 1024
         )
+        inline_budget = int(
+            getattr(self.settings, "material_inline_prefetch_budget_bytes", 64 * 1024 * 1024)
+            or 64 * 1024 * 1024
+        )
         total_bytes = sum(max(0, int(obj.get("size_bytes") or 0)) for _, obj, _ in dedup_byte_items)
+        if getattr(state, "sealed_ordered_parts", None) is not None and total_bytes > inline_budget:
+            raise ProviderRequestError(
+                "MATERIAL_INLINE_PREFETCH_BUDGET_EXCEEDED",
+                f"Composite inline prefetch bytes ({total_bytes}) exceed safety budget ({inline_budget})",
+            )
         if total_bytes > max_total:
             return
 

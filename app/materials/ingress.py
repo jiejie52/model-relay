@@ -139,9 +139,22 @@ class MaterialIngress:
         ingress_id: str | None = None,
         purpose: str = "inference_input",
         eligible_contracts: list[dict[str, Any]] | tuple[dict[str, Any], ...] | None = None,
+        parse_mode: str = "none",
     ) -> dict[str, Any]:
         ingress_id = ingress_id or f"ing_{uuid4().hex}"
         ingress_started_ms = now_ms()
+        normalized_parse_mode = str(parse_mode or "none").strip().lower()
+        if normalized_parse_mode not in {"none", "structured_ir"}:
+            raise MaterialIngressError(
+                {"source": "relay", "code": "INVALID_PARSE_MODE", "message": "parse_mode must be none or structured_ir"},
+                status_code=422,
+                ingress_id=ingress_id,
+            )
+        is_structured_source = normalized_parse_mode == "structured_ir" or purpose == "source_document"
+        if is_structured_source:
+            route_binding = None
+            target_connection_id = None
+            eligible_contracts = None
         resolved_connection_id = route_binding.connection_id if route_binding is not None else target_connection_id
         provider = route_binding.provider if route_binding is not None else None
         model = route_binding.model if route_binding is not None else None
@@ -465,6 +478,9 @@ class MaterialIngress:
                     "durability": "provider_bound" if resolved_connection_id else "relay_backed",
                     "parent_material_id": parent_material_id,
                     "ordinal": ordinal,
+                    "material_kind": "source_document" if is_structured_source else "atomic",
+                    "parse_mode": normalized_parse_mode,
+                    "parse_status": "queued" if normalized_parse_mode == "structured_ir" else "none",
                     "metadata": material_metadata,
                     "created_at": utcnow().isoformat(),
                 }

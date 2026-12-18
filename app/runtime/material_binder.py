@@ -1794,18 +1794,23 @@ class MaterialBinder:
         return await verify_and_pin_historical(self.repo, state)
 
     async def _bind_legacy_plan(self, state):
+        target_bind_ids = (
+            list(state.expanded_bind_material_ids)
+            if getattr(state, "expanded_bind_material_ids", None) is not None
+            else list(state.material_ids)
+        )
         existing_binding_snapshot = state.request_row.get("material_binding_snapshot")
         if not isinstance(existing_binding_snapshot, list):
             existing_binding_snapshot = None
         if existing_binding_snapshot is not None:
-            expected_ids = [str(value) for value in state.material_ids]
+            expected_ids = [str(value) for value in target_bind_ids]
             actual_ids = [str(item.get("material_id") or "") for item in existing_binding_snapshot]
             if actual_ids != expected_ids:
                 raise ProviderRequestError("MATERIAL_BINDING_MISMATCH",
                     "Frozen material binding identities differ from the accepted material manifest")
         binding_started_ms = now_ms()
         state.material_bindings = await self.freeze_for_request(
-            material_ids=state.material_ids,
+            material_ids=target_bind_ids,
             connection_id=str(state.snapshot["connection_id"]),
             tenant_id=state.request_row["tenant_id"],
             conversation_hash=state.request_row["conversation_hash"],
@@ -1830,7 +1835,7 @@ class MaterialBinder:
             gemini_session_material_ids=(
                 [str(x) for x in (state.session.get("material_manifest") or []) if str(x)]
                 if state.session.get("context_policy") == "conversation"
-                else [str(x) for x in state.material_ids if str(x)]
+                else [str(x) for x in target_bind_ids if str(x)]
                 if uses_request_material_cache_candidates_layout(state.session)
                 else []
             ),
@@ -1840,6 +1845,13 @@ class MaterialBinder:
             context_policy=state.snapshot.get("context_policy", state.session.get("context_policy", "conversation")),
             effective_wire_protocol=state.snapshot.get("effective_wire_protocol") or state.snapshot.get("protocol"),
         )
+        if getattr(state, "composite_expansion", None) is not None:
+            from app.runtime.composite_expander import build_sealed_ordered_parts
+
+            state.sealed_ordered_parts = build_sealed_ordered_parts(
+                state.composite_expansion,
+                state.material_bindings,
+            )
         log_info(
             logger,
             "material_bindings_frozen",
@@ -1847,7 +1859,7 @@ class MaterialBinder:
             session_id=state.session_id,
             connection_id=state.snapshot.get("connection_id"),
             route_revision=route_revision(state.session),
-            material_count=len(state.material_ids),
+            material_count=len(target_bind_ids),
             reused_snapshot=existing_binding_snapshot is not None,
             duration_ms=elapsed_ms(binding_started_ms),
         )

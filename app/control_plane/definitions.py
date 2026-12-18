@@ -155,18 +155,31 @@ class ProtocolProfileSpec:
 
     supports_native_history_material_reuse: bool = False
     history_material_part_kinds: tuple[str, ...] = ()
+    supports_composite_multimodal_sequence: bool = False
+    supported_material_placement_versions: tuple[str, ...] = ("material-placement/2",)
+    composite_interleaved_part_kinds: tuple[str, ...] = ()
 
     def __post_init__(self):
         if type(self.supports_native_history_material_reuse) is not bool:
             raise ValueError("History material reuse must be a boolean")
         if not self.supports_native_history_material_reuse and self.history_material_part_kinds:
             raise ValueError("Disabled history reuse cannot declare material Part kinds")
+        if type(self.supports_composite_multimodal_sequence) is not bool:
+            raise ValueError("Composite multimodal sequence support flag must be a boolean")
+        if not self.supports_composite_multimodal_sequence and self.composite_interleaved_part_kinds:
+            raise ValueError("Disabled composite multimodal sequence cannot declare interleaved Part kinds")
+        if self.supports_composite_multimodal_sequence and "material-placement/3" not in self.supported_material_placement_versions:
+            raise ValueError("Composite multimodal sequence requires material-placement/3")
 
     def canonical(self) -> dict[str, Any]:
         return {
             **({"supports_native_history_material_reuse": True,
                 "history_material_part_kinds": list(self.history_material_part_kinds)}
                if self.supports_native_history_material_reuse else {}),
+            **({"supports_composite_multimodal_sequence": True,
+                "supported_material_placement_versions": list(self.supported_material_placement_versions),
+                "composite_interleaved_part_kinds": list(self.composite_interleaved_part_kinds)}
+               if self.supports_composite_multimodal_sequence or "material-placement/3" in self.supported_material_placement_versions else {}),
             "profile_id": self.profile_id,
             "revision": self.revision,
             "protocol": self.protocol,
@@ -699,9 +712,14 @@ class ModelControlPlane:
         for offering in self.offerings.values():
             if "execution_authorization" in offering.metadata:
                 execution_authorization(offering.metadata["execution_authorization"])
-        from app.protocol_adapters.wire_projection.history_capabilities import validate_history_capability
+        from app.protocol_adapters.wire_projection.history_capabilities import (
+            validate_composite_capability,
+            validate_history_capability,
+        )
         for profile in self.protocol_profiles.values():
-            validate_history_capability(profile.canonical())
+            canonical_profile = profile.canonical()
+            validate_history_capability(canonical_profile)
+            validate_composite_capability(canonical_profile)
             if "response_evidence_headers" in profile.metadata:
                 validate_response_evidence_headers(profile.metadata["response_evidence_headers"])
         if self.status != "published":
@@ -860,6 +878,11 @@ class ModelControlPlane:
             protocol=protocol,
             supports_native_history_material_reuse=value.get("supports_native_history_material_reuse", False),
             history_material_part_kinds=tuple(value.get("history_material_part_kinds") or ()),
+            supports_composite_multimodal_sequence=value.get("supports_composite_multimodal_sequence", False),
+            supported_material_placement_versions=tuple(
+                value.get("supported_material_placement_versions") or ("material-placement/2",)
+            ),
+            composite_interleaved_part_kinds=tuple(value.get("composite_interleaved_part_kinds") or ()),
             cache=dict(value.get("cache") or {}),
             continuation=dict(value.get("continuation") or {}),
             metadata=dict(value.get("metadata") or {}),
@@ -975,6 +998,9 @@ def _builtin_protocol_profiles() -> list[ProtocolProfileSpec]:
             protocol="gemini_interactions",
             supports_native_history_material_reuse=True,
             history_material_part_kinds=("fileData", "inlineData"),
+            supports_composite_multimodal_sequence=True,
+            supported_material_placement_versions=("material-placement/2", "material-placement/3"),
+            composite_interleaved_part_kinds=("text", "image"),
             continuation={
                 "request_anchor_field": "previous_interaction_id",
                 "response_anchor_field": "id",
@@ -993,6 +1019,9 @@ def _builtin_protocol_profiles() -> list[ProtocolProfileSpec]:
             profile_id="responses-aihubmix-v1",
             revision="relay-protocol-profile/responses-aihubmix/2026-09-30.1",
             protocol="responses",
+            supports_composite_multimodal_sequence=True,
+            supported_material_placement_versions=("material-placement/2", "material-placement/3"),
+            composite_interleaved_part_kinds=("text", "image"),
             cache={
                 "supported_mechanisms": ["implicit_prefix"],
                 "prompt_cache_key_field": "prompt_cache_key",
@@ -1005,6 +1034,9 @@ def _builtin_protocol_profiles() -> list[ProtocolProfileSpec]:
             protocol="responses",
             supports_native_history_material_reuse=True,
             history_material_part_kinds=("input_file", "input_image", "input_text"),
+            supports_composite_multimodal_sequence=True,
+            supported_material_placement_versions=("material-placement/2", "material-placement/3"),
+            composite_interleaved_part_kinds=("text", "image"),
             continuation={
                 "anchor_class": "immutable_tree_anchor",
                 "request_anchor_field": "previous_response_id",
@@ -1021,6 +1053,9 @@ def _builtin_protocol_profiles() -> list[ProtocolProfileSpec]:
             profile_id="claude-messages-aihubmix-v1",
             revision="relay-protocol-profile/claude-aihubmix/2026-09-30.1",
             protocol="claude_messages",
+            supports_composite_multimodal_sequence=True,
+            supported_material_placement_versions=("material-placement/2", "material-placement/3"),
+            composite_interleaved_part_kinds=("text", "image"),
             cache={
                 "supported_mechanisms": ["breakpoint"],
                 "cache_control_field": "cache_control",
@@ -1033,6 +1068,9 @@ def _builtin_protocol_profiles() -> list[ProtocolProfileSpec]:
             protocol="gemini_native",
             supports_native_history_material_reuse=True,
             history_material_part_kinds=("fileData", "inlineData"),
+            supports_composite_multimodal_sequence=True,
+            supported_material_placement_versions=("material-placement/2", "material-placement/3"),
+            composite_interleaved_part_kinds=("text", "image"),
             cache={
                 "supported_mechanisms": ["stateful_resource"],
                 "resource_family": "cachedContents",
@@ -1049,6 +1087,9 @@ def _builtin_protocol_profiles() -> list[ProtocolProfileSpec]:
             protocol="gemini_native",
             supports_native_history_material_reuse=True,
             history_material_part_kinds=("fileData", "inlineData"),
+            supports_composite_multimodal_sequence=True,
+            supported_material_placement_versions=("material-placement/2", "material-placement/3"),
+            composite_interleaved_part_kinds=("text", "image"),
             cache={
                 "supported_mechanisms": ["stateful_resource", "implicit_prefix"],
                 "mechanism_profiles": {
@@ -1070,12 +1111,18 @@ def _builtin_protocol_profiles() -> list[ProtocolProfileSpec]:
             profile_id="chat-completions-aihubmix-v1",
             revision="relay-protocol-profile/chat-aihubmix/2026-09-30.1",
             protocol="chat_completions",
+            supports_composite_multimodal_sequence=True,
+            supported_material_placement_versions=("material-placement/2", "material-placement/3"),
+            composite_interleaved_part_kinds=("text", "image"),
             cache={"supported_mechanisms": [], "usage_mapping": "openai_compatible"},
         ),
         ProtocolProfileSpec(
             profile_id="moonshot-chat-v1",
             revision="relay-protocol-profile/moonshot/2026-09-30.1",
             protocol="moonshot_chat",
+            supports_composite_multimodal_sequence=True,
+            supported_material_placement_versions=("material-placement/2", "material-placement/3"),
+            composite_interleaved_part_kinds=("text", "image"),
             cache={"supported_mechanisms": [], "usage_mapping": "openai_compatible"},
         ),
     ]

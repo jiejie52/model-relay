@@ -1,0 +1,257 @@
+from __future__ import annotations
+
+import hashlib
+import json
+from typing import Any
+
+from app.config import Settings
+from app.materials.data_plane.materializer.composite import validate_composite_payload
+from app.materials.resolver import current_material_io_cache
+from app.persistence.object_storage import ObjectLocation, StorageRegistry
+from app.protocol_adapters.base import ProviderRequestError
+from app.v2_repository import RelayV2Repository
+
+
+async def expand_for_state(
+    repo: RelayV2Repository,
+    storage: StorageRegistry,
+    settings: Settings,
+    state: Any,
+) -> None:
+    """Expand any ``multimodal_sequence`` composite materials before binding & dispatch seal.
+
+    Strictly executes in ``not_sent`` phase before MaterialBinder and AtomicDispatchSealer.
+    For requests containing only flat materials, sets ``composite_expansion = None`` and
+    returns immediately so legacy binding/seal hashes remain bit-for-bit identical.
+    """
+    placement_plan = (state.snapshot or {}).get("material_placement_plan")
+    if isinstance(placement_plan, dict):
+        effective_ids = [str(x) for x in (placement_plan.get("current_effective_material_ids") or ()) if str(x)]
+    else:
+        effective_ids = [str(x) for x in (state.material_ids or ()) if str(x)]
+
+    state.composite_expansion = None
+    state.expanded_bind_material_ids = None
+    state.sealed_ordered_parts = None
+
+    if not effective_ids:
+        return
+
+    tenant_id = str(state.request_row["tenant_id"])
+    conversation_hash = str(state.request_row["conversation_hash"])
+    cache = current_material_io_cache()
+    materials_by_id: dict[str, dict[str, Any]] = dict(cache.materials_by_id) if cache is not None else {}
+
+    missing_ids = [mid for mid in dict.fromkeys(effective_ids) if mid not in materials_by_id]
+    if missing_ids:
+        loaded = await repo.get_materials_map(
+            missing_ids,
+            tenant_id=tenant_id,
+            conversation_hash=conversation_hash,
+        )
+        materials_by_id.update(loaded)
+        if cache is not None:
+            cache.materials_by_id.update(loaded)
+
+    for mid in effective_ids:
+        row = materials_by_id.get(mid)
+        if not row:
+            raise ProviderRequestError("MATERIAL_NOT_FOUND", f"Frozen material {mid} not found")
+        if row.get("material_kind") == "source_document":
+            raise ProviderRequestError(
+                "SOURCE_DOCUMENT_NOT_DIRECTLY_INFERABLE",
+                f"Material {mid} is a source_document; materialize it before inference",
+            )
+
+    has_composite = any(
+        (materials_by_id.get(mid) or {}).get("material_kind") == "multimodal_sequence"
+        for mid in effective_ids
+    )
+    if not has_composite:
+        return
+
+    # Verify frozen Session & ProtocolProfile certification before expanding composite inputs.
+    placement_marker = ((state.session.get("metadata") or {}).get("_relay_material_placement") or {})
+    if placement_marker.get("contract_version") != "material-placement/3":
+        raise ProviderRequestError(
+            "MATERIAL_PLACEMENT_UPGRADE_REQUIRED",
+            "Session was frozen without material-placement/3 composite sequence support",
+        )
+    profile = ((state.session.get("metadata") or {}).get("_relay_route") or {}).get("protocol_profile") or {}
+    if profile.get("supports_composite_multimodal_sequence") is not True:
+        raise ProviderRequestError(
+            "PROTOCOL_COMPOSITE_SEQUENCE_UNSUPPORTED",
+            "Frozen ProtocolProfile does not certify composite multimodal sequences",
+        )
+
+    slots: list[dict[str, Any]] = []
+    bind_ids: list[str] = []
+    parent_sha_by_id: dict[str, str] = {}
+    visual_count = 0
+    max_total_visuals = int(getattr(settings, "material_max_total_visuals_per_request", 128) or 128)
+
+    for mid in effective_ids:
+        row = materials_by_id[mid]
+        if row.get("material_kind") != "multimodal_sequence":
+            slots.append(
+                {
+                    "kind": "material_ref",
+                    "material_id": mid,
+                    "parent_material_id": None,
+                    "parent_sha256": None,
+                    "is_flat": True,
+                    "media_kind": "image" if str(row.get("content_type") or "").startswith("image/") else "other",
+                    "content_type": str(row.get("content_type") or "application/octet-stream"),
+                    "alt_text": str(row.get("filename") or mid),
+                }
+            )
+            if mid not in bind_ids:
+                bind_ids.append(mid)
+            continue
+
+        composite_oid = row.get("composite_object_id") or row.get("object_id")
+        if not composite_oid:
+            raise ProviderRequestError("COMPOSITE_OBJECT_MISSING", f"Composite material {mid} has no composite_object_id")
+
+        obj = await repo.get_object(
+            str(composite_oid),
+            tenant_id=tenant_id,
+            conversation_hash=conversation_hash,
+        )
+        if not obj:
+            raise ProviderRequestError("COMPOSITE_OBJECT_MISSING", f"Composite object {composite_oid} not found")
+        if cache is not None:
+            cache.objects_by_id[str(composite_oid)] = obj
+
+        loc = ObjectLocation(storage_id=obj["storage_id"], bucket=obj["bucket"], key=obj["object_key"])
+        raw_bytes = await storage.get(loc.storage_id).get_bytes(loc)
+        actual_sha = hashlib.sha256(raw_bytes).hexdigest()
+        if obj.get("sha256") and actual_sha != obj.get("sha256"):
+            raise ProviderRequestError("COMPOSITE_OBJECT_CHECKSUM_MISMATCH", f"Composite object {composite_oid} sha256 mismatch")
+
+        payload = validate_composite_payload(json.loads(raw_bytes.decode("utf-8")))
+        parent_sha = str(row.get("sha256") or actual_sha)
+        parent_sha_by_id[mid] = parent_sha
+
+        lineage = await repo.get_material_lineage(parent_material_id=mid, relation="composite_child")
+        authorized_children = {str(lr["child_material_id"]) for lr in lineage if lr.get("child_material_id")}
+
+        child_ids = [
+            str(it["material_id"])
+            for it in payload["items"]
+            if it.get("kind") == "material_ref" and it.get("material_id")
+        ]
+        missing_children = [cid for cid in dict.fromkeys(child_ids) if cid not in materials_by_id]
+        if missing_children:
+            loaded_children = await repo.get_materials_map(
+                missing_children,
+                tenant_id=tenant_id,
+                conversation_hash=conversation_hash,
+            )
+            materials_by_id.update(loaded_children)
+            if cache is not None:
+                cache.materials_by_id.update(loaded_children)
+
+        for item in payload["items"]:
+            ikind = item.get("kind")
+            if ikind == "text":
+                txt = str(item.get("text") or "")
+                if txt:
+                    slots.append(
+                        {
+                            "kind": "text",
+                            "text": txt,
+                            "parent_material_id": mid,
+                            "parent_sha256": parent_sha,
+                        }
+                    )
+            elif ikind == "material_ref":
+                cid = str(item["material_id"])
+                visual_count += 1
+                if visual_count > max_total_visuals:
+                    raise ProviderRequestError(
+                        "MATERIAL_VISUAL_LIMIT_EXCEEDED",
+                        f"Expanded visual material count exceeded request limit ({max_total_visuals})",
+                    )
+                if cid not in authorized_children:
+                    raise ProviderRequestError(
+                        "COMPOSITE_LINEAGE_VIOLATION",
+                        f"Visual child {cid} is not registered in lineage for composite {mid}",
+                    )
+                crow = materials_by_id.get(cid)
+                if not crow or crow.get("status") in {"deleted", "failed", "reupload_required"}:
+                    raise ProviderRequestError(
+                        "COMPOSITE_CHILD_UNAVAILABLE",
+                        f"Visual child {cid} referenced by composite {mid} is unavailable",
+                    )
+                if crow.get("material_kind") in {"source_document", "multimodal_sequence"}:
+                    raise ProviderRequestError(
+                        "COMPOSITE_CHILD_KIND_INVALID",
+                        f"Composite child {cid} has disallowed nested kind {crow.get('material_kind')}",
+                    )
+                slots.append(
+                    {
+                        "kind": "material_ref",
+                        "material_id": cid,
+                        "parent_material_id": mid,
+                        "parent_sha256": parent_sha,
+                        "is_flat": False,
+                        "media_kind": str(item.get("media_kind") or "image"),
+                        "content_type": str(crow.get("content_type") or item.get("content_type") or "image/png"),
+                        "alt_text": str(item.get("alt_text") or crow.get("filename") or cid),
+                    }
+                )
+                if cid not in bind_ids:
+                    bind_ids.append(cid)
+
+    state.composite_expansion = {
+        "effective_material_ids": effective_ids,
+        "bind_material_ids": bind_ids,
+        "parent_sha256_by_id": parent_sha_by_id,
+        "slots": slots,
+    }
+    state.expanded_bind_material_ids = bind_ids
+
+
+def build_sealed_ordered_parts(
+    expansion: dict[str, Any] | None,
+    material_bindings: list[dict[str, Any]],
+) -> list[dict[str, Any]] | None:
+    if expansion is None:
+        return None
+    by_id = {str(b.get("material_id")): b for b in material_bindings}
+    sealed: list[dict[str, Any]] = []
+    for idx, slot in enumerate(expansion.get("slots") or ()):
+        if slot.get("kind") == "text":
+            sealed.append(
+                {
+                    "slot_index": idx,
+                    "kind": "text",
+                    "text": str(slot.get("text") or ""),
+                    "parent_material_id": slot.get("parent_material_id"),
+                }
+            )
+        elif slot.get("kind") == "material_ref":
+            mid = str(slot["material_id"])
+            binding = by_id.get(mid)
+            if not binding:
+                raise ProviderRequestError(
+                    "MATERIAL_BINDING_MISSING",
+                    f"Bound snapshot missing for expanded material {mid}",
+                )
+            sealed.append(
+                {
+                    "slot_index": idx,
+                    "kind": "material_ref",
+                    "material_id": mid,
+                    "parent_material_id": slot.get("parent_material_id"),
+                    "parent_sha256": slot.get("parent_sha256"),
+                    "is_flat": bool(slot.get("is_flat", False)),
+                    "media_kind": str(slot.get("media_kind") or "image"),
+                    "content_type": str(binding.get("content_type") or slot.get("content_type") or "image/png"),
+                    "object_id": binding.get("object_id"),
+                    "representation": binding.get("representation"),
+                    "alt_text": str(slot.get("alt_text") or mid),
+                }
+            )
+    return sealed

@@ -139,3 +139,33 @@ def session_history_request_path(
         f"{safe_segment(session_id)}/history/"
         f"history-v{next_version}-{safe_segment(request_id)}.json"
     )
+
+
+def material_manifest_key(
+    settings: Settings, tenant_id: str, conversation_hash: str, object_id: str
+) -> str:
+    return f"{_root(settings, tenant_id, conversation_hash)}/data-plane/manifests/{safe_segment(object_id)}/manifest.json"
+
+
+def material_ir_sequence_key(
+    settings: Settings, tenant_id: str, conversation_hash: str, object_id: str
+) -> str:
+    return f"{_root(settings, tenant_id, conversation_hash)}/data-plane/ir/{safe_segment(object_id)}/ir-sequence.jsonl"
+
+
+def material_ir_structure_key(
+    settings: Settings, tenant_id: str, conversation_hash: str, object_id: str
+) -> str:
+    return f"{_root(settings, tenant_id, conversation_hash)}/data-plane/ir/{safe_segment(object_id)}/ir-structure.json"
+
+
+def material_derived_visual_key(
+    settings: Settings, tenant_id: str, conversation_hash: str, object_id: str, filename: str
+) -> str:
+    return f"{_root(settings, tenant_id, conversation_hash)}/data-plane/visuals/{safe_segment(object_id)}/{safe_segment(filename)}"
+
+
+def material_composite_part_key(
+    settings: Settings, tenant_id: str, conversation_hash: str, object_id: str, filename: str
+) -> str:
+    return f"{_root(settings, tenant_id, conversation_hash)}/data-plane/materialized/{safe_segment(object_id)}/{safe_segment(filename)}"

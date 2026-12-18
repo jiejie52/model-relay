@@ -95,17 +95,33 @@ def project_current_user_content(
     *,
     material_ids: list[str],
     material_bindings: list[dict[str, Any]],
+    sealed_ordered_parts: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     parts: list[dict[str, Any]] = []
     by_id = {str(x.get("material_id")): x for x in material_bindings}
-    for material_id in material_ids:
-        binding = by_id.get(str(material_id))
-        if not binding:
-            raise ProviderRequestError(
-                "MATERIAL_BINDING_MISSING",
-                f"Frozen Gemini binding missing for {material_id}",
-            )
-        parts.append(project_material_part(binding, material_id=str(material_id)))
+    if sealed_ordered_parts is not None:
+        for slot in sealed_ordered_parts:
+            skind = slot.get("kind")
+            if skind == "text":
+                parts.append({"text": str(slot.get("text") or "")})
+            elif skind == "material_ref":
+                mid = str(slot.get("material_id") or "")
+                binding = by_id.get(mid)
+                if not binding:
+                    raise ProviderRequestError(
+                        "MATERIAL_BINDING_MISSING",
+                        f"Frozen Gemini binding missing for {mid}",
+                    )
+                parts.append(project_material_part(binding, material_id=mid))
+    else:
+        for material_id in material_ids:
+            binding = by_id.get(str(material_id))
+            if not binding:
+                raise ProviderRequestError(
+                    "MATERIAL_BINDING_MISSING",
+                    f"Frozen Gemini binding missing for {material_id}",
+                )
+            parts.append(project_material_part(binding, material_id=str(material_id)))
 
     value = snapshot.get("input")
     if isinstance(value, str):

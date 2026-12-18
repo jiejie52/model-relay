@@ -296,7 +296,28 @@ async def bind_for_current_turn(binder, state, bind_legacy):
     # The installed binding must include the pin identity. bind_for_plan installs
     # the original snapshot; the enriched pin references are separate sealed facts.
     state.historical_pinned_bindings = await binder.verify_and_pin_historical(state)
-    state.projected_material_occurrences = [{"binding": b} for b in snapshots]
+    expansion = getattr(state, "composite_expansion", None)
+    if expansion is not None:
+        from app.runtime.composite_expander import build_sealed_ordered_parts
+
+        state.sealed_ordered_parts = build_sealed_ordered_parts(expansion, snapshots)
+        snap_by_id = {str(s["material_id"]): s for s in snapshots}
+        projected: list[dict] = []
+        for idx, slot in enumerate(expansion.get("slots") or ()):
+            if slot.get("kind") != "material_ref":
+                continue
+            mid = str(slot["material_id"])
+            projected.append(
+                {
+                    "binding": snap_by_id[mid],
+                    "wire_part_index": idx,
+                    "logical_parent_material_id": slot.get("parent_material_id"),
+                    "composite_parent_sha256": slot.get("parent_sha256"),
+                }
+            )
+        state.projected_material_occurrences = projected
+    else:
+        state.projected_material_occurrences = [{"binding": b} for b in snapshots]
 
 
 def verify_pre_seal_material_invariants(state):
@@ -304,7 +325,13 @@ def verify_pre_seal_material_invariants(state):
     # projected to this Request. The wire digest checks only visible turns.
     placement = verify_placement(state.snapshot["material_placement_plan"],
         session=state.plan.session_record, history=state.plan.history)
-    if [b["material_id"] for b in state.material_bindings] != placement["current_effective_material_ids"]:
+    expansion = getattr(state, "composite_expansion", None)
+    expected_bound_ids = (
+        list(expansion["bind_material_ids"])
+        if expansion is not None
+        else list(placement["current_effective_material_ids"])
+    )
+    if [b["material_id"] for b in state.material_bindings] != expected_bound_ids:
         raise ProviderRequestError("CURRENT_TURN_MATERIAL_BINDING_MISMATCH", "Current bindings differ from the frozen placement")
     physical = state.provider_physical_plan or {}
     protocol = state.snapshot.get("effective_wire_protocol") or state.snapshot.get("protocol")
@@ -321,8 +348,12 @@ def verify_pre_seal_material_invariants(state):
         )
     else:
         from app.protocol_adapters.wire_projection.gemini_wire import project_history_contents, project_current_user_content
-        current = project_current_user_content(state.snapshot, material_ids=state.material_ids,
-            material_bindings=state.material_bindings)
+        current = project_current_user_content(
+            state.snapshot,
+            material_ids=state.material_ids,
+            material_bindings=state.material_bindings,
+            sealed_ordered_parts=getattr(state, "sealed_ordered_parts", None),
+        )
         current_parts = current.get("parts") or []
         if protocol == "gemini_interactions":
             matches = (physical.get("protocol") == "gemini_interactions"
@@ -343,12 +374,22 @@ def verify_pre_seal_material_invariants(state):
     occurrences = []
     for index, wrapped in enumerate(state.projected_material_occurrences):
         binding = wrapped["binding"]
-        occurrences.append({**route_identity(state.session), "source_request_id": state.request_id,
+        wire_idx = wrapped.get("wire_part_index", index)
+        logical_parent = wrapped.get("logical_parent_material_id")
+        origin_key = logical_parent or binding["material_id"]
+        occ_item = {**route_identity(state.session), "source_request_id": state.request_id,
             "material_id": binding["material_id"], "content_sha256": binding["content_sha256"],
             "binding_generation": binding["binding_generation"], "representation_kind": binding["representation"],
             "history_entry_index": placement["history_version"], "user_content_index": 2 * placement["history_version"],
-            "part_index": index, "part_digest": stable_hash(current_parts[index]),
-            "origin": "request_explicit" if binding["material_id"] in explicit else "session_manifest_auto",
-            "binding": {k: v for k, v in binding.items() if k != "inline_data"}})
+            "part_index": index, "part_digest": stable_hash(current_parts[wire_idx]),
+            "origin": "request_explicit" if origin_key in explicit else "session_manifest_auto",
+            "binding": {k: v for k, v in binding.items() if k != "inline_data"}}
+        if expansion is not None:
+            occ_item["wire_part_index"] = wire_idx
+            if logical_parent is not None:
+                occ_item["logical_parent_material_id"] = logical_parent
+            if wrapped.get("composite_parent_sha256") is not None:
+                occ_item["composite_parent_sha256"] = wrapped["composite_parent_sha256"]
+        occurrences.append(occ_item)
     state.projected_material_occurrences = occurrences
     return occurrences

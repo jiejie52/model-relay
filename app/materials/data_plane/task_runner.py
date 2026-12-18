@@ -1,0 +1,477 @@
+from __future__ import annotations
+
+import asyncio
+from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
+import hashlib
+import inspect
+import json
+import logging
+import multiprocessing
+import time
+from typing import Any
+
+from app.config import Settings
+from app.core.idempotency import stable_hash
+from app.materials.data_plane.materializer.engine import MaterializerEngine
+from app.materials.data_plane.parsing.base import parse_document_bytes
+from app.materials.data_plane.parsing.integrity import ParseValidationError
+from app.observability import error as log_error, info as log_info, warning as log_warning
+from app.persistence.object_storage import ObjectLocation, StorageRegistry
+from app.storage_paths import (
+    material_derived_visual_key,
+    material_ir_sequence_key,
+    material_ir_structure_key,
+    material_manifest_key,
+)
+from app.utils import utcnow
+from app.v2_repository import RelayV2Repository
+
+logger = logging.getLogger("model-relay-data-plane")
+
+
+class MaterialCpuPool:
+    """Bounded, spawn-isolated ProcessPoolExecutor with idle shutdown and BrokenProcessPool self-healing."""
+
+    def __init__(self, settings: Settings) -> None:
+        self.settings = settings
+        self._executor: ProcessPoolExecutor | None = None
+        self._inflight = 0
+        self._last_used_mono = time.monotonic()
+        self._lock = asyncio.Lock()
+
+    def _ensure_executor(self) -> ProcessPoolExecutor:
+        if self._executor is None:
+            ctx = multiprocessing.get_context("spawn")
+            kwargs: dict[str, Any] = {
+                "max_workers": int(self.settings.material_cpu_pool_max_workers),
+                "mp_context": ctx,
+            }
+            if "max_tasks_per_child" in inspect.signature(ProcessPoolExecutor.__init__).parameters:
+                kwargs["max_tasks_per_child"] = int(self.settings.material_cpu_pool_max_tasks_per_child)
+            self._executor = ProcessPoolExecutor(**kwargs)
+            log_info(
+                logger,
+                "material_cpu_pool_started",
+                max_workers=self.settings.material_cpu_pool_max_workers,
+                max_tasks_per_child=self.settings.material_cpu_pool_max_tasks_per_child,
+            )
+        return self._executor
+
+    async def run(self, fn: Any, *args: Any, **kwargs: Any) -> Any:
+        loop = asyncio.get_running_loop()
+        async with self._lock:
+            executor = self._ensure_executor()
+            self._inflight += 1
+            self._last_used_mono = time.monotonic()
+        try:
+            if kwargs:
+                from functools import partial
+
+                call = partial(fn, *args, **kwargs)
+                return await loop.run_in_executor(executor, call)
+            return await loop.run_in_executor(executor, fn, *args)
+        except BrokenProcessPool as exc:
+            log_error(logger, "material_cpu_pool_broken", exc_info=True)
+            await self.shutdown(wait=False)
+            raise ParseValidationError(
+                "MATERIAL_CPU_POOL_BROKEN",
+                "CPU parser subprocess crashed during execution",
+                status_code=500,
+            ) from exc
+        finally:
+            async with self._lock:
+                self._inflight = max(0, self._inflight - 1)
+                self._last_used_mono = time.monotonic()
+
+    async def maybe_reap_idle(self) -> bool:
+        async with self._lock:
+            if self._executor is None or self._inflight > 0:
+                return False
+            idle_secs = time.monotonic() - self._last_used_mono
+            if idle_secs < float(self.settings.material_cpu_pool_idle_shutdown_seconds):
+                return False
+            executor = self._executor
+            self._executor = None
+        executor.shutdown(wait=False)
+        log_info(logger, "material_cpu_pool_idle_reaped", idle_seconds=round(idle_secs, 2))
+        return True
+
+    async def shutdown(self, *, wait: bool = False) -> None:
+        async with self._lock:
+            executor = self._executor
+            self._executor = None
+            self._inflight = 0
+        if executor is not None:
+            executor.shutdown(wait=wait)
+            log_info(logger, "material_cpu_pool_shutdown", wait=wait)
+
+
+class MaterialTaskRunner:
+    """Runs lease-fenced `parse_source` and `materialize_recipe` tasks."""
+
+    def __init__(
+        self,
+        repo: RelayV2Repository,
+        storage: StorageRegistry,
+        settings: Settings,
+        cpu_pool: MaterialCpuPool | None = None,
+    ) -> None:
+        self.repo = repo
+        self.storage = storage
+        self.settings = settings
+        self.cpu_pool = cpu_pool or MaterialCpuPool(settings)
+        self.materializer = MaterializerEngine(repo, storage, settings)
+
+    async def run_claimed_task(self, task: dict[str, Any], *, worker_id: str) -> dict[str, Any]:
+        task_id = str(task["id"])
+        lease_epoch = int(task["lease_epoch"])
+        task_type = str(task["task_type"])
+        stop_heartbeat = asyncio.Event()
+        lease_lost = False
+
+        async def _heartbeat() -> None:
+            nonlocal lease_lost
+            interval = float(self.settings.material_task_heartbeat_seconds)
+            while not stop_heartbeat.is_set():
+                try:
+                    await asyncio.wait_for(stop_heartbeat.wait(), timeout=interval)
+                    return
+                except asyncio.TimeoutError:
+                    ok = await self.repo.renew_material_task_lease_v1(
+                        task_id=task_id,
+                        worker_id=worker_id,
+                        lease_epoch=lease_epoch,
+                        lease_seconds=int(self.settings.material_task_lease_seconds),
+                    )
+                    if not ok:
+                        lease_lost = True
+                        log_warning(logger, "material_task_lease_lost", task_id=task_id, worker_id=worker_id, lease_epoch=lease_epoch)
+                        return
+
+        hb_task = asyncio.create_task(_heartbeat(), name=f"mat_hb:{task_id}")
+        try:
+            if task_type == "parse_source":
+                summary, source_patch = await self._execute_parse_source(task)
+            elif task_type == "materialize_recipe":
+                summary = await self._execute_materialize_recipe(task)
+                source_patch = None
+            else:
+                raise ParseValidationError("MATERIAL_TASK_TYPE_UNSUPPORTED", f"Unsupported material task_type: {task_type}", status_code=422)
+
+            if lease_lost:
+                raise RuntimeError("Material task lease was lost prior to completion")
+
+            committed = await self.repo.complete_material_task_v1(
+                task_id=task_id,
+                worker_id=worker_id,
+                lease_epoch=lease_epoch,
+                result_summary=summary,
+                source_material_patch=source_patch,
+            )
+            if not committed:
+                raise RuntimeError("Material task completion rejected by execution fence")
+            return summary
+        except asyncio.CancelledError:
+            raise
+        except ParseValidationError as exc:
+            err_payload = {"code": exc.code, "message": exc.message, "status_code": exc.status_code}
+            retryable = exc.code == "MATERIAL_CPU_POOL_BROKEN" and str(task.get("execution_mode")) == "async"
+            await self.repo.fail_material_task_v1(
+                task_id=task_id,
+                worker_id=worker_id,
+                lease_epoch=lease_epoch,
+                error=err_payload,
+                retryable=retryable,
+            )
+            raise
+        except Exception as exc:
+            err_payload = {"code": "MATERIAL_TASK_EXECUTION_FAILED", "message": str(exc)[:300]}
+            await self.repo.fail_material_task_v1(
+                task_id=task_id,
+                worker_id=worker_id,
+                lease_epoch=lease_epoch,
+                error=err_payload,
+                retryable=str(task.get("execution_mode")) == "async",
+            )
+            raise
+        finally:
+            stop_heartbeat.set()
+            hb_task.cancel()
+            try:
+                await hb_task
+            except asyncio.CancelledError:
+                pass
+
+    async def _execute_parse_source(self, task: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+        tenant_id = str(task["tenant_id"])
+        conversation_hash = str(task["conversation_hash"])
+        source_material_id = str(task.get("source_material_id") or "")
+        input_spec = dict(task.get("input_spec") or {})
+        mat = await self.repo.get_material(
+            source_material_id,
+            tenant_id=tenant_id,
+            conversation_hash=conversation_hash,
+        )
+        if not mat:
+            raise ParseValidationError("SOURCE_MATERIAL_NOT_FOUND", f"Source material {source_material_id} not found", status_code=404)
+
+        obj_id = mat.get("object_id")
+        if not obj_id:
+            fallback = await self.repo.get_material_fallback(source_material_id)
+            obj_id = fallback.get("object_id") if fallback else None
+        if not obj_id:
+            raise ParseValidationError("SOURCE_OBJECT_MISSING", "Source material has no backed object_id", status_code=404)
+        obj = await self.repo.get_object(str(obj_id), tenant_id=tenant_id, conversation_hash=conversation_hash)
+        if not obj:
+            raise ParseValidationError("SOURCE_OBJECT_MISSING", "Source object record missing", status_code=404)
+
+        loc = ObjectLocation(storage_id=obj["storage_id"], bucket=obj["bucket"], key=obj["object_key"])
+        raw_bytes = await self.storage.get(loc.storage_id).get_bytes(loc)
+
+        parse_options = {
+            **dict(input_spec.get("parse_options") or {}),
+            "max_visuals_per_source": int(self.settings.material_max_visuals_per_source),
+            "max_zip_ratio": float(self.settings.material_docx_max_zip_ratio),
+            "max_uncompressed_bytes": int(self.settings.material_docx_max_uncompressed_bytes),
+            "chart_dpi": int(self.settings.material_chart_dpi),
+        }
+        parsed = await self.cpu_pool.run(
+            parse_document_bytes,
+            raw_bytes,
+            filename=str(mat.get("filename") or "document"),
+            content_type=str(mat.get("content_type") or "application/octet-stream"),
+            source_material_id=source_material_id,
+            options=parse_options,
+        )
+
+        backend = self.storage.get(self.settings.default_storage_id)
+        now_iso = utcnow().isoformat()
+
+        # 1. Host derived visual assets deterministically and idempotently (upsert=True).
+        visual_index_by_asset = {
+            str(entry.get("asset_id")): entry
+            for entry in parsed.manifest.get("visuals_index") or []
+            if entry.get("asset_id")
+        }
+        lineage_rows: list[dict[str, Any]] = []
+        hosted_visuals: list[dict[str, Any]] = []
+
+        for idx, vis in enumerate(parsed.derived_visuals):
+            vis_obj_id = f"obj_vis_{vis.sha256[:32]}"
+            vis_filename = f"{vis.asset_id}{vis.extension}"
+            vis_key = material_derived_visual_key(self.settings, tenant_id, conversation_hash, vis_obj_id, vis_filename)
+            vis_loc = await backend.put_bytes(vis_key, vis.data, content_type=vis.content_type)
+            await self.repo.upsert_object(
+                {
+                    "id": vis_obj_id,
+                    "tenant_id": tenant_id,
+                    "conversation_hash": conversation_hash,
+                    "storage_id": vis_loc.storage_id,
+                    "bucket": vis_loc.bucket,
+                    "object_key": vis_loc.key,
+                    "sha256": vis.sha256,
+                    "size_bytes": len(vis.data),
+                    "content_type": vis.content_type,
+                    "created_at": now_iso,
+                }
+            )
+
+            vis_material_id = (
+                f"mat_vis_{stable_hash((tenant_id, conversation_hash, source_material_id, vis.source_ref, vis.sha256))[:24]}"
+            )
+            vis_idempotency = f"derived_visual:{source_material_id}:{vis.source_ref}:{vis.sha256[:16]}"
+            vis_meta = {
+                "_relay_material_intent": {
+                    "purpose": "inference_input",
+                    "internal_role": "visual_child",
+                },
+                "_relay_visual_child": {
+                    "parent_material_id": source_material_id,
+                    "asset_id": vis.asset_id,
+                    "kind": vis.kind,
+                    "width": vis.width,
+                    "height": vis.height,
+                    "caption": vis.caption,
+                    "semantic_label": vis.semantic_label,
+                },
+            }
+            await self.repo.upsert_material(
+                {
+                    "id": vis_material_id,
+                    "tenant_id": tenant_id,
+                    "conversation_hash": conversation_hash,
+                    "status": "ready",
+                    "idempotency_key": vis_idempotency,
+                    "filename": vis_filename,
+                    "content_type": vis.content_type,
+                    "size_bytes": len(vis.data),
+                    "declared_size": len(vis.data),
+                    "actual_size": len(vis.data),
+                    "sha256": vis.sha256,
+                    "object_id": vis_obj_id,
+                    "source_kind": "derived_visual",
+                    "source_ref": vis.source_ref,
+                    "source_recoverable": False,
+                    "parent_material_id": source_material_id,
+                    "ordinal": idx,
+                    "durability_policy": "relay_backed",
+                    "fallback_policy": "always",
+                    "durability": "relay_backed",
+                    "material_kind": "derived_visual",
+                    "parse_status": "none",
+                    "parse_mode": "none",
+                    "metadata": vis_meta,
+                    "created_at": now_iso,
+                }
+            )
+            await self.repo.upsert_material_fallback(
+                {
+                    "material_id": vis_material_id,
+                    "object_id": vis_obj_id,
+                    "storage_id": vis_loc.storage_id,
+                    "bucket": vis_loc.bucket,
+                    "object_key": vis_loc.key,
+                    "sha256": vis.sha256,
+                    "size_bytes": len(vis.data),
+                    "retention_policy": "derived_visual",
+                    "created_at": now_iso,
+                }
+            )
+            if vis.asset_id in visual_index_by_asset:
+                visual_index_by_asset[vis.asset_id]["material_id"] = vis_material_id
+                visual_index_by_asset[vis.asset_id]["object_id"] = vis_obj_id
+            lineage_rows.append(
+                {
+                    "tenant_id": tenant_id,
+                    "conversation_hash": conversation_hash,
+                    "child_material_id": vis_material_id,
+                    "parent_material_id": source_material_id,
+                    "relation": "derived_visual",
+                    "source_ref": vis.source_ref,
+                    "part_index": idx,
+                    "metadata": {"asset_id": vis.asset_id, "kind": vis.kind, "sha256": vis.sha256},
+                }
+            )
+            hosted_visuals.append(
+                {
+                    "asset_id": vis.asset_id,
+                    "material_id": vis_material_id,
+                    "object_id": vis_obj_id,
+                    "content_type": vis.content_type,
+                    "sha256": vis.sha256,
+                    "size_bytes": len(vis.data),
+                    "source_ref": vis.source_ref,
+                }
+            )
+
+        if lineage_rows:
+            await self.repo.upsert_material_lineage(lineage_rows)
+
+        # 2. Persist single-copy IR NDJSON, IR structure JSON, and lightweight manifest JSON.
+        ir_seq_bytes = (
+            "\n".join(json.dumps(u, ensure_ascii=False, separators=(",", ":")) for u in parsed.ir_sequence_lines) + "\n"
+        ).encode("utf-8")
+        ir_seq_sha = hashlib.sha256(ir_seq_bytes).hexdigest()
+        ir_seq_obj_id = f"obj_irseq_{ir_seq_sha[:32]}"
+        ir_seq_loc = await backend.put_bytes(
+            material_ir_sequence_key(self.settings, tenant_id, conversation_hash, ir_seq_obj_id),
+            ir_seq_bytes,
+            content_type="application/x-ndjson",
+        )
+        await self.repo.upsert_object(
+            {
+                "id": ir_seq_obj_id,
+                "tenant_id": tenant_id,
+                "conversation_hash": conversation_hash,
+                "storage_id": ir_seq_loc.storage_id,
+                "bucket": ir_seq_loc.bucket,
+                "object_key": ir_seq_loc.key,
+                "sha256": ir_seq_sha,
+                "size_bytes": len(ir_seq_bytes),
+                "content_type": "application/x-ndjson",
+                "created_at": now_iso,
+            }
+        )
+
+        ir_struct_bytes = json.dumps(parsed.ir_structure, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        ir_struct_sha = hashlib.sha256(ir_struct_bytes).hexdigest()
+        ir_struct_obj_id = f"obj_irstruct_{ir_struct_sha[:32]}"
+        ir_struct_loc = await backend.put_bytes(
+            material_ir_structure_key(self.settings, tenant_id, conversation_hash, ir_struct_obj_id),
+            ir_struct_bytes,
+            content_type="application/json",
+        )
+        await self.repo.upsert_object(
+            {
+                "id": ir_struct_obj_id,
+                "tenant_id": tenant_id,
+                "conversation_hash": conversation_hash,
+                "storage_id": ir_struct_loc.storage_id,
+                "bucket": ir_struct_loc.bucket,
+                "object_key": ir_struct_loc.key,
+                "sha256": ir_struct_sha,
+                "size_bytes": len(ir_struct_bytes),
+                "content_type": "application/json",
+                "created_at": now_iso,
+            }
+        )
+
+        manifest_payload = {
+            **parsed.manifest,
+            "source_material_id": source_material_id,
+            "ir_sequence_object_id": ir_seq_obj_id,
+            "ir_structure_object_id": ir_struct_obj_id,
+        }
+        manifest_bytes = json.dumps(manifest_payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        manifest_sha = hashlib.sha256(manifest_bytes).hexdigest()
+        manifest_obj_id = f"obj_manifest_{manifest_sha[:32]}"
+        manifest_loc = await backend.put_bytes(
+            material_manifest_key(self.settings, tenant_id, conversation_hash, manifest_obj_id),
+            manifest_bytes,
+            content_type="application/json",
+        )
+        await self.repo.upsert_object(
+            {
+                "id": manifest_obj_id,
+                "tenant_id": tenant_id,
+                "conversation_hash": conversation_hash,
+                "storage_id": manifest_loc.storage_id,
+                "bucket": manifest_loc.bucket,
+                "object_key": manifest_loc.key,
+                "sha256": manifest_sha,
+                "size_bytes": len(manifest_bytes),
+                "content_type": "application/json",
+                "created_at": now_iso,
+            }
+        )
+
+        summary = {
+            "source_material_id": source_material_id,
+            "parser_version": parsed.parser_version,
+            "manifest_object_id": manifest_obj_id,
+            "ir_sequence_object_id": ir_seq_obj_id,
+            "ir_structure_object_id": ir_struct_obj_id,
+            "stats": parsed.manifest.get("stats") or {},
+            "derived_visual_count": len(hosted_visuals),
+            "derived_visuals": hosted_visuals,
+            "warnings": parsed.manifest.get("warnings") or [],
+        }
+        source_patch = {
+            "parse_status": "ready",
+            "parser_version": parsed.parser_version,
+            "manifest_object_id": manifest_obj_id,
+            "ir_sequence_object_id": ir_seq_obj_id,
+            "ir_structure_object_id": ir_struct_obj_id,
+            "parsed_at": now_iso,
+        }
+        return summary, source_patch
+
+    async def _execute_materialize_recipe(self, task: dict[str, Any]) -> dict[str, Any]:
+        input_spec = dict(task.get("input_spec") or {})
+        recipe = dict(input_spec.get("recipe") or {})
+        return await self.materializer.materialize(
+            tenant_id=str(task["tenant_id"]),
+            conversation_hash=str(task["conversation_hash"]),
+            recipe=recipe,
+        )

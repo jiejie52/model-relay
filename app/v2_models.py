@@ -10,7 +10,9 @@ from pydantic import BaseModel, Field, model_validator
 ContextPolicy = Literal["conversation", "explicit"]
 RequestContextPolicy = Literal["conversation", "explicit", "session_materials_only"]
 ExecutionMode = Literal["sync", "async"]
-MaterialPurpose = Literal["inference_input", "archive"]
+MaterialPurpose = Literal["inference_input", "archive", "source_document"]
+ParseMode = Literal["none", "structured_ir"]
+ParseExecution = Literal["sync", "async"]
 CacheMode = Literal["off", "auto", "on"]
 CacheMechanismPreference = Literal["auto", "implicit_prefix", "stateful_resource"]
 
@@ -217,6 +219,9 @@ class MaterialCreateJSON(BaseModel):
     provider: str | None = Field(default=None, max_length=80)
     model: str | None = Field(default=None, max_length=200)
     purpose: MaterialPurpose = "inference_input"
+    parse_mode: ParseMode = "none"
+    parse_execution: ParseExecution = "async"
+    parse_options: dict[str, Any] = Field(default_factory=dict)
     # Legacy compatibility hint only. RouteResolver remains authoritative.
     target_connection_id: str | None = Field(default=None, max_length=120)
     durability_policy: Literal["native_first", "relay_backed"] = "native_first"
@@ -235,7 +240,7 @@ class MaterialCreateJSON(BaseModel):
         count = int(bool(self.source_url)) + int(bool(self.content_base64))
         if count != 1:
             raise ValueError("exactly one of source_url or content_base64 is required")
-        if self.purpose == "inference_input":
+        if self.purpose == "inference_input" and self.parse_mode != "structured_ir":
             if not (self.model and self.model.strip()):
                 raise ValueError("model is required for inference_input material")
             if self.provider is not None and not self.provider.strip():
@@ -281,4 +286,39 @@ class MaterialResponse(BaseModel):
     source_ref: str | None = None
     parent_material_id: str | None = None
     ordinal: int | None = None
+    material_kind: str = "atomic"
+    parse_mode: str = "none"
+    parse_status: str = "none"
+    parse_task_id: str | None = None
+    manifest_object_id: str | None = None
+    recipe_sha256: str | None = None
     created_at: datetime | None = None
+
+
+class MaterialMaterializeRequest(BaseModel):
+    tenant_id: str = Field(min_length=1, max_length=200)
+    conversation_hash: str = Field(min_length=1, max_length=256)
+    execution_mode: ExecutionMode = "sync"
+    recipe: dict[str, Any]
+
+
+class MaterialScanRequest(BaseModel):
+    tenant_id: str = Field(min_length=1, max_length=200)
+    conversation_hash: str = Field(min_length=1, max_length=256)
+    material_ids: list[str] = Field(min_length=1, max_length=32)
+    patterns: list[str] = Field(min_length=1, max_length=16)
+    case_sensitive: bool = False
+    max_matches: int = Field(default=100, ge=1, le=200)
+    context_chars: int = Field(default=80, ge=16, le=240)
+
+
+class MaterialSliceRequest(BaseModel):
+    tenant_id: str | None = Field(default=None, max_length=200)
+    conversation_hash: str | None = Field(default=None, max_length=256)
+    unit_ids: list[str] | None = None
+    section_ids: list[str] | None = None
+    source_refs: list[str] | None = None
+    start_unit_index: int | None = Field(default=None, ge=0)
+    end_unit_index: int | None = Field(default=None, ge=0)
+    max_bytes: int | None = Field(default=None, ge=1024)
+    truncate: bool = False

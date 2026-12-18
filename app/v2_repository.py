@@ -47,6 +47,23 @@ _CONTINUATION_SCHEMA_PROBES: tuple[tuple[str, str], ...] = (
     ),
 )
 _CONTINUATION_SCHEMA_MIGRATION = "sql/019_continuation_schema_repair.sql"
+_DATA_PLANE_SCHEMA_PROBES: tuple[tuple[str, str], ...] = (
+    (
+        "relay_materials",
+        "id,material_kind,parse_status,parse_mode,parser_version,"
+        "manifest_object_id,ir_sequence_object_id,ir_structure_object_id,"
+        "composite_object_id,recipe_sha256,parse_error,parsed_at",
+    ),
+    (
+        "relay_material_lineage",
+        "id,child_material_id,parent_material_id,relation,source_ref,part_index",
+    ),
+    (
+        "relay_material_tasks",
+        "id,task_type,execution_pool,execution_mode,status,lease_owner,lease_epoch",
+    ),
+)
+_DATA_PLANE_SCHEMA_MIGRATION = "sql/022_material_data_plane.sql"
 
 
 class ContinuationSchemaError(RuntimeError):
@@ -131,6 +148,28 @@ async def verify_continuation_schema_at_startup(
         return bool(await repo.verify_continuation_schema())
     except ContinuationSchemaError as exc:
         log_continuation_schema_error(logger, exc, role=role)
+        return False
+
+
+async def verify_material_data_plane_schema_at_startup(
+    repo: Any,
+    *,
+    role: str,
+    logger: logging.Logger,
+) -> bool:
+    """Probe Material Data Plane schema compatibility once at startup, logging only failures."""
+    if not hasattr(repo, "verify_data_plane_schema"):
+        return True
+    try:
+        return bool(await repo.verify_data_plane_schema())
+    except Exception as exc:
+        log_error(
+            logger,
+            "material_data_plane_schema_incompatible",
+            migration=_DATA_PLANE_SCHEMA_MIGRATION,
+            role=role,
+            error_message=str(exc),
+        )
         return False
 
 
@@ -1047,6 +1086,7 @@ class RelayV2Repository(RelayRepository):
         fence_epoch: int,
         material_occurrences: list | None = None,
         continuation_anchor: dict[str, Any] | None = None,
+        placement_contract_version: str | None = None,
     ) -> bool:
         result = await self._placement_rpc(
             "complete_relay_request_v66",
@@ -1063,6 +1103,7 @@ class RelayV2Repository(RelayRepository):
                 "p_fence_epoch": fence_epoch,
                 **({"_material_occurrences": material_occurrences} if material_occurrences is not None else {}),
                 **({"_continuation_anchor": continuation_anchor} if continuation_anchor is not None else {}),
+                **({"_placement_contract_version": placement_contract_version} if placement_contract_version else {}),
             },
         )
         return bool(result)
@@ -1470,19 +1511,35 @@ class RelayV2Repository(RelayRepository):
 
     async def _placement_rpc(self, name, arguments):
         args = dict(arguments)
-        if name in {"accept_relay_request_v3", "accept_relay_request_v66"} and (args.get("p_metadata") or {}).get("_relay_material_placement"):
-            return await self.backend.rpc("accept_relay_request_v89", {"p_args": args})
+        placement_version = args.pop("_placement_contract_version", None)
+        if name in {"accept_relay_request_v3", "accept_relay_request_v66"}:
+            placement_meta = (args.get("p_metadata") or {}).get("_relay_material_placement") or {}
+            contract_ver = placement_meta.get("contract_version")
+            if contract_ver == "material-placement/3":
+                return await self.backend.rpc("accept_relay_request_v110", {"p_args": args})
+            if placement_meta:
+                return await self.backend.rpc("accept_relay_request_v89", {"p_args": args})
         if "_continuation_anchor" in args:
             anchor = args.pop("_continuation_anchor")
             occurrences = args.pop("_material_occurrences", None)
             if not isinstance(anchor, dict) or anchor.get("schema_version") != "relay-continuation-anchor/2":
                 raise ValueError("Unsupported continuation anchor schema version")
-            return await self.backend.rpc("complete_continuation_context_v91", {
+            rpc_name = (
+                "complete_continuation_context_v110"
+                if placement_version == "material-placement/3"
+                else "complete_continuation_context_v91"
+            )
+            return await self.backend.rpc(rpc_name, {
                 "p_args": args, "p_material_occurrences": occurrences, "p_anchor": anchor,
             })
         if "_material_occurrences" in args:
             occurrences = args.pop("_material_occurrences")
-            return await self.backend.rpc("complete_material_request_v89", {
+            rpc_name = (
+                "complete_material_request_v110"
+                if placement_version == "material-placement/3"
+                else "complete_material_request_v89"
+            )
+            return await self.backend.rpc(rpc_name, {
                 "p_args": args, "p_material_occurrences": occurrences})
         return await self.backend.rpc(name, args)
 
@@ -1754,6 +1811,229 @@ class RelayV2Repository(RelayRepository):
             "p_args": {"p_" + key: value for key, value in kwargs.items()},
             "p_material_occurrences": material_occurrences,
             "p_historical_bindings": historical_bindings, "p_safety_seconds": safety_seconds}))
+
+    async def seal_materials_and_dispatch_v110(self, *, material_occurrences, historical_bindings, safety_seconds, **kwargs):
+        return bool(await self.backend.rpc("seal_materials_and_dispatch_v110", {
+            "p_args": {"p_" + key: value for key, value in kwargs.items()},
+            "p_material_occurrences": material_occurrences,
+            "p_historical_bindings": historical_bindings, "p_safety_seconds": safety_seconds}))
+
+    async def seal_continuation_context_v110(
+        self, *, continuation_binding, anchor_safety_seconds,
+        material_occurrences=None, historical_bindings=None, safety_seconds=None, **kwargs
+    ):
+        return bool(await self.backend.rpc("seal_continuation_context_v110", {
+            "p_args": {"p_" + key: value for key, value in kwargs.items()},
+            "p_material_occurrences": material_occurrences,
+            "p_historical_bindings": historical_bindings, "p_safety_seconds": safety_seconds,
+            "p_continuation_binding": continuation_binding, "p_anchor_safety_seconds": anchor_safety_seconds,
+        }))
+
+    async def verify_data_plane_schema(self, *, force: bool = False) -> bool:
+        if getattr(self, "_data_plane_schema_verified", False) and not force:
+            return True
+        from app.supabase import SupabaseError
+
+        for table, columns in _DATA_PLANE_SCHEMA_PROBES:
+            try:
+                await self.backend.select(table, select=columns, limit=0)
+            except SupabaseError as exc:
+                is_mismatch, _parsed = _parse_supabase_schema_mismatch(exc)
+                if is_mismatch:
+                    self._data_plane_schema_verified = False
+                    raise RuntimeError(
+                        f"Material Data Plane schema mismatch on {table!r}. Apply {_DATA_PLANE_SCHEMA_MIGRATION}."
+                    ) from exc
+                return False
+            except Exception:
+                return False
+        self._data_plane_schema_verified = True
+        return True
+
+    async def upsert_object(self, row: dict[str, Any]) -> dict[str, Any]:
+        rows = await self.backend.upsert("relay_objects", row, on_conflict="id")
+        return rows[0]
+
+    async def upsert_material(self, row: dict[str, Any]) -> dict[str, Any]:
+        rows = await self.backend.upsert("relay_materials", row, on_conflict="id")
+        return rows[0]
+
+    async def upsert_material_lineage(self, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        if not rows:
+            return []
+        return await self.backend.upsert(
+            "relay_material_lineage",
+            rows,
+            on_conflict="child_material_id,parent_material_id,relation,part_index",
+        )
+
+    async def get_material_lineage(
+        self,
+        *,
+        parent_material_id: str | None = None,
+        child_material_id: str | None = None,
+        relation: str | None = None,
+    ) -> list[dict[str, Any]]:
+        filters: dict[str, str] = {}
+        if parent_material_id:
+            filters["parent_material_id"] = f"eq.{parent_material_id}"
+        if child_material_id:
+            filters["child_material_id"] = f"eq.{child_material_id}"
+        if relation:
+            filters["relation"] = f"eq.{relation}"
+        return await self.backend.select(
+            "relay_material_lineage",
+            filters=filters,
+            order="part_index.asc,created_at.asc",
+        )
+
+    async def create_or_get_material_task(self, row: dict[str, Any]) -> dict[str, Any]:
+        from app.supabase import SupabaseError
+
+        try:
+            rows = await self.backend.insert("relay_material_tasks", row)
+            return rows[0]
+        except SupabaseError as exc:
+            if exc.status_code == 409:
+                existing = await self.backend.select(
+                    "relay_material_tasks",
+                    filters={
+                        "tenant_id": f"eq.{row['tenant_id']}",
+                        "idempotency_key": f"eq.{row['idempotency_key']}",
+                    },
+                    limit=1,
+                )
+                if existing:
+                    return existing[0]
+            raise
+
+    async def get_material_task(
+        self, task_id: str | UUID, *, tenant_id: str | None = None
+    ) -> dict[str, Any] | None:
+        filters: dict[str, str] = {"id": f"eq.{task_id}"}
+        if tenant_id:
+            filters["tenant_id"] = f"eq.{tenant_id}"
+        rows = await self.backend.select("relay_material_tasks", filters=filters, limit=1)
+        return rows[0] if rows else None
+
+    async def claim_material_task_v1(
+        self,
+        *,
+        worker_id: str,
+        execution_pools: list[str],
+        lease_seconds: int,
+        task_id: str | UUID | None = None,
+    ) -> dict[str, Any] | None:
+        result = await self.backend.rpc(
+            "claim_material_task_v1",
+            {
+                "p_worker_id": worker_id,
+                "p_execution_pools": list(execution_pools),
+                "p_lease_seconds": int(lease_seconds),
+                "p_task_id": str(task_id) if task_id is not None else None,
+            },
+        )
+        if isinstance(result, list):
+            return result[0] if result else None
+        return result if isinstance(result, dict) else None
+
+    async def renew_material_task_lease_v1(
+        self,
+        *,
+        task_id: str | UUID,
+        worker_id: str,
+        lease_epoch: int,
+        lease_seconds: int,
+    ) -> bool:
+        result = await self.backend.rpc(
+            "renew_material_task_lease_v1",
+            {
+                "p_task_id": str(task_id),
+                "p_worker_id": worker_id,
+                "p_lease_epoch": int(lease_epoch),
+                "p_lease_seconds": int(lease_seconds),
+            },
+        )
+        return bool(result)
+
+    async def complete_material_task_v1(
+        self,
+        *,
+        task_id: str | UUID,
+        worker_id: str,
+        lease_epoch: int,
+        result_summary: dict[str, Any],
+        source_material_patch: dict[str, Any] | None = None,
+    ) -> bool:
+        result = await self.backend.rpc(
+            "complete_material_task_v1",
+            {
+                "p_task_id": str(task_id),
+                "p_worker_id": worker_id,
+                "p_lease_epoch": int(lease_epoch),
+                "p_result_summary": result_summary,
+                "p_source_material_patch": source_material_patch,
+            },
+        )
+        return bool(result)
+
+    async def fail_material_task_v1(
+        self,
+        *,
+        task_id: str | UUID,
+        worker_id: str,
+        lease_epoch: int,
+        error: dict[str, Any],
+        retryable: bool = False,
+        retry_delay_seconds: int = 5,
+    ) -> bool:
+        result = await self.backend.rpc(
+            "fail_material_task_v1",
+            {
+                "p_task_id": str(task_id),
+                "p_worker_id": worker_id,
+                "p_lease_epoch": int(lease_epoch),
+                "p_error": error,
+                "p_retryable": bool(retryable),
+                "p_retry_delay_seconds": int(retry_delay_seconds),
+            },
+        )
+        return bool(result)
+
+    async def reconcile_material_task_v1(
+        self,
+        *,
+        task_id: str | UUID,
+        worker_id: str,
+        lease_epoch: int,
+        error: dict[str, Any],
+    ) -> dict[str, Any]:
+        raw = await self.backend.rpc(
+            "reconcile_material_task_v1",
+            {
+                "p_task_id": str(task_id),
+                "p_worker_id": worker_id,
+                "p_lease_epoch": int(lease_epoch),
+                "p_error": error,
+            },
+        )
+        return raw if isinstance(raw, dict) else {}
+
+    async def has_unfinished_material_tasks(self, pools: set[str] | list[str]) -> bool:
+        pool_list = [str(x).strip() for x in pools if str(x).strip()]
+        if not pool_list:
+            return False
+        rows = await self.backend.select(
+            "relay_material_tasks",
+            filters={
+                "execution_mode": "eq.async",
+                "execution_pool": _format_postgrest_in(pool_list),
+                "status": "in.(queued,running)",
+            },
+            select="id",
+            limit=1,
+        )
+        return bool(rows)
 
     async def reap_continuation_anchors(
         self,
