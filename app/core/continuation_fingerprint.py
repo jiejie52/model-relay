@@ -234,13 +234,19 @@ def native_prefix_chain(head: str, history: list[dict[str, Any]]) -> list[str]:
 
 def continuation_material_references(occurrences: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Record ordered material occurrences and the resource identity required by each."""
-    return [{
-        "history_entry_index": occ["history_entry_index"],
-        "part_index": occ["part_index"],
-        "part_digest": occ["part_digest"],
-        "material_id": occ["material_id"],
-        "binding_generation": occ["binding_generation"],
-        "representation": occ["representation_kind"],
-        "external_uri": occ["binding"].get("external_uri"),
-        "provider_binding_id": occ["binding"].get("provider_binding_id"),
-    } for occ in occurrences]
+    refs: list[dict[str, Any]] = []
+    for occ in occurrences:
+        ref = {
+            "history_entry_index": occ["history_entry_index"],
+            "part_index": occ["part_index"],
+            "part_digest": occ["part_digest"],
+            "material_id": occ["material_id"],
+            "binding_generation": occ["binding_generation"],
+            "representation": occ["representation_kind"],
+            "external_uri": occ["binding"].get("external_uri"),
+            "provider_binding_id": occ["binding"].get("provider_binding_id"),
+        }
+        if occ.get("logical_parent_material_id"):
+            ref["logical_parent_material_id"] = occ["logical_parent_material_id"]
+        refs.append(ref)
+    return refs

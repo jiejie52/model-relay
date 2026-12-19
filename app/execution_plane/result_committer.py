@@ -192,20 +192,14 @@ class ResultCommitter:
 
         committed_occurrences = []
         if snapshot.get("placement_contract_version") is not None:
-            from app.core.material_placement import route_identity, transport_user_parts
-            transport = result.history_entry.get("transport_history") or {}
-            parts, _ = transport_user_parts(transport)
-            placement = snapshot["material_placement_plan"]
-            for raw_occ in thaw_json(fact.projected_material_occurrences):
-                occ = {**raw_occ, "history_version": int(request_row["expected_history_version"]) + 1,
-                    "transport_history_hash": stable_hash(transport)}
-                if (any(occ.get(k) != v for k, v in route_identity(session).items())
-                        or occ["source_request_id"] != request_id
-                        or occ["part_digest"] != stable_hash(parts[occ["part_index"]])):
-                    raise ExecutionConflictError("Projected occurrence does not match committed native history")
-                committed_occurrences.append(occ)
-            if [o["material_id"] for o in committed_occurrences] != placement["current_effective_material_ids"]:
-                raise ExecutionConflictError("Archived material occurrences are missing or reordered")
+            committed_occurrences = await self._verify_committed_occurrences(
+                snapshot=snapshot,
+                session=session,
+                request_row=request_row,
+                request_id=request_id,
+                transport=result.history_entry.get("transport_history") or {},
+                raw_occurrences=fact.projected_material_occurrences,
+            )
         continuation_intent = snapshot.get("continuation_intent_plan") or getattr(plan, "continuation_intent_plan", None)
         topology = (continuation_intent.get("topology") or {}) if isinstance(continuation_intent, dict) else {}
         history_object_id = None
@@ -412,6 +406,115 @@ class ResultCommitter:
             status="succeeded",
         )
         return compact_result
+
+    async def _load_effective_materials(
+        self,
+        effective_ids: list[str],
+        *,
+        tenant_id: str,
+        conversation_hash: str,
+    ) -> dict[str, dict[str, Any]]:
+        """Load effective material metadata rows for placement/3 occurrence verification."""
+        if not effective_ids:
+            return {}
+        if hasattr(self.repo, "get_materials_map"):
+            return await self.repo.get_materials_map(
+                effective_ids,
+                tenant_id=tenant_id,
+                conversation_hash=conversation_hash,
+            )
+        if hasattr(self.repo, "get_material"):
+            out: dict[str, dict[str, Any]] = {}
+            for mid in effective_ids:
+                row = await self.repo.get_material(mid, tenant_id=tenant_id, conversation_hash=conversation_hash)
+                if row:
+                    out[str(mid)] = row
+            return out
+        return {}
+
+    async def _verify_committed_occurrences(
+        self,
+        *,
+        snapshot: dict[str, Any],
+        session: dict[str, Any],
+        request_row: dict[str, Any],
+        request_id: str,
+        transport: dict[str, Any],
+        raw_occurrences: Any,
+    ) -> list[dict[str, Any]]:
+        """Reconcile archived occurrences against native transport parts and placement contract."""
+        from app.core.material_placement import PLACEMENT_V3, route_identity, transport_user_parts
+
+        parts, _ = transport_user_parts(transport)
+        placement = snapshot["material_placement_plan"]
+        identity = route_identity(session)
+        history_version = int(request_row["expected_history_version"]) + 1
+        transport_hash = stable_hash(transport)
+
+        committed_occurrences: list[dict[str, Any]] = []
+        for raw_occ in thaw_json(raw_occurrences):
+            occ = {
+                **raw_occ,
+                "history_version": history_version,
+                "transport_history_hash": transport_hash,
+            }
+            wire_idx = occ.get("wire_part_index", occ.get("part_index"))
+            if (
+                any(occ.get(k) != v for k, v in identity.items())
+                or occ["source_request_id"] != request_id
+                or isinstance(wire_idx, bool)
+                or not isinstance(wire_idx, int)
+                or wire_idx < 0
+                or wire_idx >= len(parts)
+                or occ["part_digest"] != stable_hash(parts[wire_idx])
+            ):
+                raise ExecutionConflictError("Projected occurrence does not match committed native history")
+            committed_occurrences.append(occ)
+
+        effective_ids = list(placement["current_effective_material_ids"])
+        if snapshot.get("placement_contract_version") != PLACEMENT_V3:
+            if (
+                [o["material_id"] for o in committed_occurrences] != effective_ids
+                or any(o.get("logical_parent_material_id") is not None for o in committed_occurrences)
+            ):
+                raise ExecutionConflictError("Archived material occurrences are missing or reordered")
+            return committed_occurrences
+
+        effective_index = {str(mid): idx for idx, mid in enumerate(effective_ids)}
+        last_idx = -1
+        flat_counts: dict[str, int] = {}
+        child_counts: dict[str, int] = {}
+        for occ in committed_occurrences:
+            parent_id = occ.get("logical_parent_material_id")
+            logical_id = str(parent_id or occ["material_id"])
+            if logical_id not in effective_index:
+                raise ExecutionConflictError("Archived material occurrences are missing or reordered")
+            idx = effective_index[logical_id]
+            if idx < last_idx:
+                raise ExecutionConflictError("Archived material occurrences are missing or reordered")
+            last_idx = idx
+            if parent_id is not None:
+                child_counts[str(parent_id)] = child_counts.get(str(parent_id), 0) + 1
+            else:
+                flat_counts[str(occ["material_id"])] = flat_counts.get(str(occ["material_id"]), 0) + 1
+
+        materials_map = await self._load_effective_materials(
+            [str(mid) for mid in effective_ids],
+            tenant_id=str(request_row["tenant_id"]),
+            conversation_hash=str(request_row["conversation_hash"]),
+        )
+        for mid in effective_ids:
+            eid = str(mid)
+            mrow = materials_map.get(eid)
+            if not mrow or mrow.get("material_kind") == "source_document":
+                raise ExecutionConflictError("Archived material occurrences are missing or reordered")
+            if mrow.get("material_kind") == "multimodal_sequence":
+                if flat_counts.get(eid, 0) != 0:
+                    raise ExecutionConflictError("Archived material occurrences are missing or reordered")
+            elif flat_counts.get(eid, 0) != 1 or child_counts.get(eid, 0) != 0:
+                raise ExecutionConflictError("Archived material occurrences are missing or reordered")
+
+        return committed_occurrences
 
     @staticmethod
     def _build_committed_anchor(snapshot, topology, binding, history, observation, request_row, upstream_handle):

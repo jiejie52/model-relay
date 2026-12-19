@@ -288,17 +288,23 @@ def verify_parent_chain_material_coverage(
     if not historical_only:
         return True, None
 
-    covered_mids: set[str] = {
-        str(b["material_id"])
-        for b in (anchor_material_bindings or ())
-        if isinstance(b, dict) and b.get("material_id")
-    }
+    covered_mids: set[str] = set()
+    for b in anchor_material_bindings or ():
+        if not isinstance(b, dict):
+            continue
+        if b.get("material_id"):
+            covered_mids.add(str(b["material_id"]))
+        if b.get("logical_parent_material_id"):
+            covered_mids.add(str(b["logical_parent_material_id"]))
     for turn in delta_turns or ():
         if not isinstance(turn, dict):
             continue
         for occ in (turn.get("material_occurrences") or ()):
-            if isinstance(occ, dict) and occ.get("material_id"):
-                covered_mids.add(str(occ["material_id"]))
+            if isinstance(occ, dict):
+                if occ.get("material_id"):
+                    covered_mids.add(str(occ["material_id"]))
+                if occ.get("logical_parent_material_id"):
+                    covered_mids.add(str(occ["logical_parent_material_id"]))
         for mid in (turn.get("material_ids") or ()):
             if mid:
                 covered_mids.add(str(mid))
