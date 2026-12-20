@@ -58,11 +58,15 @@ async def expand_for_state(
         if cache is not None:
             cache.materials_by_id.update(loaded)
 
+    from app.materials.status import UNUSABLE_TERMINAL_OR_RETIRING, UNUSABLE_WITH_INFLIGHT, is_material_retiring
+
     for mid in effective_ids:
         row = materials_by_id.get(mid)
         if not row:
             raise ProviderRequestError("MATERIAL_NOT_FOUND", f"Frozen material {mid} not found")
-        if row.get("status") in {"deleted", "failed", "reupload_required", "receiving", "binding"}:
+        if is_material_retiring(row):
+            raise ProviderRequestError("MATERIAL_RETIRING", f"Frozen material {mid} is retiring and cannot be used")
+        if row.get("status") in UNUSABLE_WITH_INFLIGHT:
             raise ProviderRequestError("MATERIAL_NOT_USABLE", f"Frozen material {mid} is in status {row.get('status')}")
         if row.get("material_kind") == "source_document":
             raise ProviderRequestError(
@@ -101,6 +105,11 @@ async def expand_for_state(
     bind_ids: list[str] = []
     parent_sha_by_id: dict[str, str] = {}
     visual_count = 0
+    composite_text_bytes = 0
+    inline_budget = int(
+        getattr(settings, "material_inline_prefetch_budget_bytes", 64 * 1024 * 1024)
+        or 64 * 1024 * 1024
+    )
     max_part_visuals = int(getattr(settings, "material_max_composite_visuals_per_part", 64) or 64)
     max_total_visuals = int(getattr(settings, "material_max_total_visuals_per_request", 128) or 128)
 
@@ -179,18 +188,39 @@ async def expand_for_state(
             if cache is not None:
                 cache.materials_by_id.update(loaded_children)
 
+        if cache is None:
+            raise ProviderRequestError(
+                "MATERIAL_IO_SCOPE_MISSING",
+                f"Composite expansion for {mid} requires an active material_io_scope",
+            )
+        text_oid = f"composite_text:{composite_oid}"
+        text_pool = bytearray()
+
         part_visual_count = 0
         for item in payload["items"]:
             ikind = item.get("kind")
             if ikind == "text":
                 txt = str(item.get("text") or "")
                 if txt:
+                    chunk = txt.encode("utf-8")
+                    chunk_len = len(chunk)
+                    if composite_text_bytes + chunk_len > inline_budget:
+                        raise ProviderRequestError(
+                            "MATERIAL_INLINE_PREFETCH_BUDGET_EXCEEDED",
+                            f"Composite text bytes ({composite_text_bytes + chunk_len}) exceed safety budget ({inline_budget})",
+                        )
+                    t_start = len(text_pool)
+                    text_pool.extend(chunk)
+                    t_end = len(text_pool)
+                    composite_text_bytes += chunk_len
                     slots.append(
                         {
                             "kind": "text",
-                            "text": txt,
+                            "text_object_id": text_oid,
+                            "text_slice": [t_start, t_end],
+                            "text_sha256": hashlib.sha256(chunk).hexdigest(),
+                            "text_byte_len": chunk_len,
                             "parent_material_id": mid,
-                            "parent_sha256": parent_sha,
                         }
                     )
             elif ikind == "material_ref":
@@ -213,7 +243,12 @@ async def expand_for_state(
                         f"Visual child {cid} is not registered in lineage for composite {mid}",
                     )
                 crow = materials_by_id.get(cid)
-                if not crow or crow.get("status") in {"deleted", "failed", "reupload_required"}:
+                if is_material_retiring(crow):
+                    raise ProviderRequestError(
+                        "MATERIAL_RETIRING",
+                        f"Visual child {cid} referenced by composite {mid} is retiring",
+                    )
+                if not crow or crow.get("status") in UNUSABLE_TERMINAL_OR_RETIRING:
                     raise ProviderRequestError(
                         "COMPOSITE_CHILD_UNAVAILABLE",
                         f"Visual child {cid} referenced by composite {mid} is unavailable",
@@ -249,10 +284,16 @@ async def expand_for_state(
                 if cid not in bind_ids:
                     bind_ids.append(cid)
 
+        if text_pool:
+            cache.bytes_by_object_id[text_oid] = bytes(text_pool)
+            cache.verified_object_ids.add(text_oid)
+        del text_pool, payload, raw_bytes
+
     state.composite_expansion = {
         "effective_material_ids": effective_ids,
         "bind_material_ids": bind_ids,
         "parent_sha256_by_id": parent_sha_by_id,
+        "composite_text_bytes": composite_text_bytes,
         "slots": slots,
     }
     state.expanded_bind_material_ids = bind_ids
@@ -264,6 +305,7 @@ async def expand_for_state(
         slot_count=len(slots),
         visual_count=visual_count,
         bind_material_count=len(bind_ids),
+        composite_text_bytes=composite_text_bytes,
     )
 
 
@@ -281,7 +323,10 @@ def build_sealed_ordered_parts(
                 {
                     "slot_index": idx,
                     "kind": "text",
-                    "text": str(slot.get("text") or ""),
+                    "text_object_id": str(slot.get("text_object_id") or ""),
+                    "text_slice": list(slot.get("text_slice") or [0, 0]),
+                    "text_sha256": str(slot.get("text_sha256") or ""),
+                    "text_byte_len": int(slot.get("text_byte_len") or 0),
                     "parent_material_id": slot.get("parent_material_id"),
                 }
             )

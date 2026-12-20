@@ -290,12 +290,14 @@ class ClaudeMessagesV2Adapter:
         allowed_modalities = self._allowed_modalities(context.snapshot)
         sealed_parts = getattr(context, "sealed_ordered_parts", None)
         if sealed_parts is not None:
+            from app.materials.resolver import resolve_sealed_text_slot
+
             by_id = {str(b.get("material_id")): b for b in context.material_bindings}
             for slot in sealed_parts:
                 if slot.get("kind") == "text":
                     if allowed_modalities is not None and "text" not in allowed_modalities:
                         raise ProviderRequestError("MATERIAL_MODALITY_UNSUPPORTED", "Current model does not accept text input")
-                    parts.append({"type": "text", "text": str(slot.get("text") or "")})
+                    parts.append({"type": "text", "text": resolve_sealed_text_slot(slot)})
                 elif slot.get("kind") == "material_ref":
                     material_id = str(slot.get("material_id") or "")
                     binding = by_id.get(material_id, {})

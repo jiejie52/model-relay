@@ -395,9 +395,16 @@ async def _validate_materials_for_route(
     max_total_visuals = int(getattr(services.settings, "material_max_total_visuals_per_request", 128) or 128)
     for material_id in material_ids:
         material = snapshot.materials_by_id.get(str(material_id))
-        if not material or material.get("status") in {
-            "failed", "deleted", "reupload_required", "receiving", "binding"
-        }:
+        from app.materials.status import UNUSABLE_WITH_INFLIGHT, is_material_retiring
+
+        if is_material_retiring(material):
+            raise ExecutionRequestError(status_code=409, detail={
+                "code": "MATERIAL_RETIRING",
+                "message": "提交的材料已过期正在回收，请重新上传或物化后再试。",
+                "material_id": material_id,
+                **({"filename": material.get("filename")} if isinstance(material, dict) and material.get("filename") else {}),
+            })
+        if not material or material.get("status") in UNUSABLE_WITH_INFLIGHT:
             log_warning(
                 logger,
                 "material_route_validation_failed",
@@ -521,7 +528,17 @@ async def _validate_materials_for_route(
             supported_transports = contract.get("metadata", {}).get("material_transport", {}).get("supported_material_transports", [])
             for cid in vis_ids:
                 crow = snapshot.materials_by_id.get(cid)
-                if not crow or crow.get("status") in {"failed", "deleted", "reupload_required", "receiving", "binding"}:
+                if is_material_retiring(crow):
+                    raise ExecutionRequestError(
+                        status_code=409,
+                        detail={
+                            "code": "MATERIAL_RETIRING",
+                            "message": "复合多模态引用的视觉子材料已过期正在回收，请重新物化后再试。",
+                            "material_id": cid,
+                            "parent_material_id": material_id,
+                        },
+                    )
+                if not crow or crow.get("status") in UNUSABLE_WITH_INFLIGHT:
                     raise ExecutionRequestError(
                         status_code=409,
                         detail={

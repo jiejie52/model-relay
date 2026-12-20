@@ -51,10 +51,12 @@ def plan_effective_materials(*, session, explicit_material_ids, history, profile
         verified = [dict(o) for o in ledger]
         deduplicate_auto = False
 
+    from app.materials.status import UNUSABLE_TERMINAL_OR_RETIRING
+
     by_id = {str(row["id"]): row for row in material_rows}
     for occ in verified if (model_history_visible and history_reuse_enabled) else []:
         row = by_id.get(occ["material_id"])
-        if not row or row.get("sha256") != occ["content_sha256"] or row.get("status") in {"deleted", "failed", "reupload_required"}:
+        if not row or row.get("sha256") != occ["content_sha256"] or row.get("status") in UNUSABLE_TERMINAL_OR_RETIRING:
             raise MaterialPlacementError("HISTORY_MATERIAL_OCCURRENCE_CORRUPTED")
     explicit = list(dict.fromkeys(explicit_material_ids))
     if context_policy not in {"conversation", "explicit", "session_materials_only"}:

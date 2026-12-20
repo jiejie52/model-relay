@@ -202,7 +202,9 @@ class ChatCompletionsV2Adapter:
             has_media = False
             for slot in sealed_parts:
                 if slot.get("kind") == "text":
-                    out_parts.append({"type": "text", "text": str(slot.get("text") or "")})
+                    from app.materials.resolver import resolve_sealed_text_slot
+
+                    out_parts.append({"type": "text", "text": resolve_sealed_text_slot(slot)})
                 elif slot.get("kind") == "material_ref":
                     material_id = str(slot.get("material_id") or "")
                     binding = by_id.get(material_id, {})

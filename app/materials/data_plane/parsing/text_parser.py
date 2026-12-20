@@ -4,6 +4,7 @@ import hashlib
 import re
 from typing import Any
 
+from app.materials.data_plane.naming import format_source_ref
 from app.materials.data_plane.parsing.base import ParsedDocumentResult
 from app.materials.data_plane.parsing.integrity import (
     ParseValidationError,
@@ -11,7 +12,7 @@ from app.materials.data_plane.parsing.integrity import (
     compute_ir_integrity,
 )
 
-PARSER_VERSION = "text-ir/1.1"
+PARSER_VERSION = "text-ir/1.2"
 _HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
 _DEFAULT_UNIT_TARGET_CHARS = 4000
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[。！？.!?;；\n])\s*")
@@ -98,7 +99,7 @@ def parse_text_bytes(
         idx = len(units)
         uid = f"U{idx + 1:05d}"
         block_id = f"B{block_counter}"
-        source_ref = block_id
+        source_ref = format_source_ref(fname, block_id)
         tagged = f"[{fname}#{block_id} line:{line_start}-{line_end}]\n{body}"
         unit_obj = {
             "unit_id": uid,
@@ -202,7 +203,7 @@ def parse_text_bytes(
         "estimated_tokens": max(1, total_chars // 2),
         "head_preview": head_preview,
         "tail_preview": tail_preview,
-        "stats": {
+        "counts": {
             "heading": sec_counter,
             "paragraph": max(0, len(units) - sec_counter),
             "unit_count": len(units),
@@ -214,8 +215,8 @@ def parse_text_bytes(
         "integrity": integrity,
         "outline": outline,
         "tables_index": [],
-        "visuals_index": [],
-        "units_index": units_index,
+        "visual_assets": [],
+        "object_index": units_index,
         "warnings": warnings,
     }
     ir_structure = {

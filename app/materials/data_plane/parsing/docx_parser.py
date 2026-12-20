@@ -12,6 +12,7 @@ from typing import Any
 
 from lxml import etree
 
+from app.materials.data_plane.naming import format_source_ref
 from app.materials.data_plane.parsing.base import DerivedVisualPayload, ParsedDocumentResult
 from app.materials.data_plane.parsing.chart_renderer import (
     bytes_sha256,
@@ -29,7 +30,7 @@ from app.materials.data_plane.parsing.integrity import (
     validate_docx_archive,
 )
 
-PARSER_VERSION = "docx-ir/1.3"
+PARSER_VERSION = "docx-ir/1.4"
 
 NS = {
     "w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main",
@@ -362,6 +363,8 @@ class _DocxIRParser:
         self.track_changes = {"insertions": 0, "deletions": 0}
         self._ole_count = 0
         self._smartart_count = 0
+        self._complex_drawingml_count = 0
+        self._vml_count = 0
         self.counts = {
             k: 0
             for k in (
@@ -617,7 +620,7 @@ class _DocxIRParser:
         norm_bytes, norm_mime, norm_ext, width, height, _converted = image_dimensions_or_normalize(blob, mime_type=mime)
         aid = self._next_asset_id("IMG")
         self.counts["image"] += 1
-        source_ref = f"{aid}@{block_id}"
+        source_ref = format_source_ref(self.filename, f"{aid}@{block_id}")
         is_vector_or_unreadable = (
             width is None
             or height is None
@@ -703,7 +706,7 @@ class _DocxIRParser:
                 self.warnings.append({"code": w_code, "block_id": block_id, "asset_id": aid})
         except Exception as exc:
             self.warnings.append({"code": "CHART_RENDER_FAILED", "block_id": block_id, "message": str(exc)})
-        source_ref = f"{aid}@{block_id}"
+        source_ref = format_source_ref(self.filename, f"{aid}@{block_id}")
         if png_bytes and self._record_visual_limit(block_id, aid):
             chart_sha = bytes_sha256(png_bytes)
             self.visuals[aid] = DerivedVisualPayload(
@@ -995,7 +998,7 @@ class _DocxIRParser:
         for c in cells:
             if c.get("colspan", 1) > 1:
                 merge_summary.append(
-                    {"kind": "colspan", "r": c["r"], "c": c["grid_c"], "span": c["colspan"], "text": c.get("text", "")[:120]}
+                    {"kind": "colspan", "r": c["r"], "c": c["grid_c"], "span": c["colspan"]}
                 )
             if c.get("vmerge") == "restart":
                 span_cnt = 1
@@ -1008,7 +1011,7 @@ class _DocxIRParser:
                     rr += 1
                 c["rowspan"] = span_cnt
                 merge_summary.append(
-                    {"kind": "rowspan", "r": c["r"], "c": c["grid_c"], "span": span_cnt, "text": c.get("text", "")[:120]}
+                    {"kind": "rowspan", "r": c["r"], "c": c["grid_c"], "span": span_cnt}
                 )
         md = _markdown_table(rows)
         self.counts["table"] += 1
@@ -1025,6 +1028,60 @@ class _DocxIRParser:
             "markdown": md,
             "section_path": list(self.section_stack),
             "locator": self._locator(part, body_index, tbl),
+        }
+
+    def _detect_package_capabilities(self) -> dict[str, int]:
+        """Scan package parts and content-bearing Word XML for OLE, SmartArt, complex DrawingML, and VML."""
+        names = set(self._zip_member_map.values())
+        skip_exact = {
+            "word/styles.xml",
+            "word/numbering.xml",
+            "word/settings.xml",
+            "word/fontTable.xml",
+            "word/webSettings.xml",
+        }
+        skip_prefix = ("word/charts/", "word/diagrams/", "word/theme/")
+        ole_xml = 0
+        smartart_rel = 0
+        vml_objects = 0
+        complex_drawingml = 0
+        for name in names:
+            norm = normalize_zip_part_name(name)
+            if not (norm.startswith("word/") and norm.endswith(".xml")):
+                continue
+            if norm in skip_exact or any(norm.startswith(p) for p in skip_prefix):
+                continue
+            root = self._xml(norm)
+            if root is None:
+                continue
+            try:
+                ole_xml += len(root.xpath(".//o:OLEObject", namespaces=NS))
+                smartart_rel += len(
+                    root.xpath(
+                        './/*[local-name()="relIds" and namespace-uri()="http://schemas.openxmlformats.org/drawingml/2006/diagram"]'
+                    )
+                )
+                v_shapes = root.xpath(".//v:shape | .//v:group", namespaces=NS)
+                vml_objects += len(v_shapes)
+                if not v_shapes:
+                    vml_objects += len(root.xpath(".//v:imagedata", namespaces=NS))
+                complex_drawingml += len(
+                    root.xpath(
+                        './/*[namespace-uri()="http://schemas.microsoft.com/office/word/2010/wordprocessingShape" and local-name()="wsp"]'
+                        ' | .//*[namespace-uri()="http://schemas.microsoft.com/office/word/2010/wordprocessingGroup" and (local-name()="wgp" or local-name()="grpSp")]'
+                    )
+                )
+            except Exception:
+                continue
+        embedding_parts = [n for n in names if normalize_zip_part_name(n).startswith("word/embeddings/") and not n.endswith("/")]
+        smartart_data = [n for n in names if re.match(r"^word/diagrams/data\d*\.xml$", normalize_zip_part_name(n))]
+        return {
+            "ole": max(ole_xml, len(embedding_parts)),
+            "ole_package_parts": len(embedding_parts),
+            "smartart": max(smartart_rel, len(smartart_data)),
+            "smartart_package_parts": len(smartart_data),
+            "complex_drawingml": complex_drawingml,
+            "vml": vml_objects,
         }
 
     def _parse_part_blocks(self, part: str, scope: str = "body") -> list[dict[str, Any]]:
@@ -1242,12 +1299,13 @@ class _DocxIRParser:
         ) -> str:
             idx = len(units)
             uid = f"U{idx + 1:05d}"
+            full_source_ref = format_source_ref(self.filename, source_ref)
             unit_obj: dict[str, Any] = {
                 "unit_id": uid,
                 "unit_index": idx,
                 "kind": kind,
                 "scope": scope,
-                "source_ref": source_ref,
+                "source_ref": full_source_ref,
                 "section_id": active_section_id,
                 "section_path": list(section_path),
                 "heading_level": heading_level,
@@ -1265,7 +1323,7 @@ class _DocxIRParser:
                 "unit_index": idx,
                 "kind": kind,
                 "scope": scope,
-                "source_ref": source_ref,
+                "source_ref": full_source_ref,
                 "section_id": active_section_id,
                 "char_count": len(text),
             }
@@ -1294,7 +1352,7 @@ class _DocxIRParser:
                     {
                         "section_id": active_section_id,
                         "block_id": str(b.get("block_id") or ""),
-                        "source_ref": str(b.get("block_id") or ""),
+                        "source_ref": format_source_ref(self.filename, str(b.get("block_id") or "")),
                         "title": heading_title[:180],
                         "level": b.get("heading_level"),
                         "start_unit_index": len(units),
@@ -1499,12 +1557,15 @@ class _DocxIRParser:
                 tables_index.append(
                     {
                         "table_id": b.get("table_id"),
+                        "block_id": b.get("block_id"),
+                        "source_ref": format_source_ref(self.filename, str(b.get("table_id") or b.get("block_id") or "")),
                         "unit_id": uid,
-                        "caption": b.get("caption") or "",
+                        "caption": str(b.get("caption") or "")[:180],
                         "rows": int(b.get("rows") or 0),
                         "cols": int(b.get("cols") or 0),
-                        "cells": b.get("cells") or [],
+                        "has_merged_cells": bool(b.get("merge_summary")),
                         "merge_summary": b.get("merge_summary") or [],
+                        "char_len": len(txt),
                     }
                 )
             if outline and scope == "body" and units:
@@ -1523,27 +1584,63 @@ class _DocxIRParser:
                 status = "complete"
             return {"support": support, "detected_count": count, "status": status}
 
+        pkg_caps = self._detect_package_capabilities()
+        total_ole = max(int(self._ole_count), int(pkg_caps["ole"]))
+        total_smartart = max(int(self._smartart_count), int(pkg_caps["smartart"]))
+        self._complex_drawingml_count = int(pkg_caps["complex_drawingml"])
+        self._vml_count = int(pkg_caps["vml"])
+        if pkg_caps["ole_package_parts"] > 0:
+            self.warnings.append(
+                {
+                    "code": "OLE_PACKAGE_PARTS_PRESENT",
+                    "count": pkg_caps["ole_package_parts"],
+                }
+            )
+        if pkg_caps["smartart_package_parts"] > 0:
+            self.warnings.append(
+                {
+                    "code": "SMARTART_PACKAGE_PARTS_PRESENT",
+                    "count": pkg_caps["smartart_package_parts"],
+                }
+            )
+        if self._complex_drawingml_count > 0:
+            self.warnings.append(
+                {
+                    "code": "COMPLEX_DRAWINGML_DETECTED",
+                    "count": self._complex_drawingml_count,
+                }
+            )
+        if self._vml_count > 0:
+            self.warnings.append(
+                {
+                    "code": "VML_OBJECTS_DETECTED",
+                    "count": self._vml_count,
+                }
+            )
+
         tc_count = int(self.track_changes.get("insertions") or 0) + int(self.track_changes.get("deletions") or 0)
         unavail_img = any(x.get("kind") == "image" for x in self.unavailable_objects)
         unavail_chart = any(x.get("kind") == "chart" for x in self.unavailable_objects)
+        text_count = int(self.counts.get("heading") or 0) + int(self.counts.get("paragraph") or 0)
+        hf_count = int(self.counts.get("header") or 0) + int(self.counts.get("footer") or 0)
         completeness = {
-            "heading": _dim("complete", int(self.counts.get("heading") or 0)),
-            "paragraph": _dim("complete", int(self.counts.get("paragraph") or 0)),
-            "table": _dim("complete", int(self.counts.get("table") or 0)),
-            "image": _dim("conditional", int(self.counts.get("image") or 0), partial_if=unavail_img),
-            "chart": _dim("conditional", int(self.counts.get("chart") or 0), partial_if=unavail_chart),
-            "textbox": _dim("complete", int(self.counts.get("textbox") or 0)),
-            "equation": _dim("complete", int(self.counts.get("equation") or 0)),
-            "hyperlink": _dim("complete", int(self.counts.get("hyperlink") or 0)),
-            "bookmark": _dim("complete", int(self.counts.get("bookmark") or 0)),
-            "comment": _dim("complete", int(self.counts.get("comment") or 0)),
-            "footnote": _dim("complete", int(self.counts.get("footnote") or 0)),
-            "endnote": _dim("complete", int(self.counts.get("endnote") or 0)),
-            "header": _dim("complete", int(self.counts.get("header") or 0)),
-            "footer": _dim("complete", int(self.counts.get("footer") or 0)),
-            "track_changes": _dim("normalized", tc_count),
-            "ole_objects": _dim("unsupported", int(self._ole_count), unsupported=True),
-            "smartart_diagrams": _dim("unsupported", int(self._smartart_count), unsupported=True),
+            "text": _dim("complete", text_count),
+            "tables": _dim("complete", int(self.counts.get("table") or 0)),
+            "images": _dim("conditional", int(self.counts.get("image") or 0), partial_if=unavail_img),
+            "charts": _dim("best_effort_structured_plus_render", int(self.counts.get("chart") or 0), partial_if=unavail_chart),
+            "textboxes": _dim("complete", int(self.counts.get("textbox") or 0)),
+            "equations": _dim("complete", int(self.counts.get("equation") or 0)),
+            "hyperlinks": _dim("complete", int(self.counts.get("hyperlink") or 0)),
+            "bookmarks": _dim("complete", int(self.counts.get("bookmark") or 0)),
+            "comments": _dim("complete", int(self.counts.get("comment") or 0)),
+            "footnotes": _dim("complete", int(self.counts.get("footnote") or 0)),
+            "endnotes": _dim("complete", int(self.counts.get("endnote") or 0)),
+            "headers_footers": _dim("complete", hf_count),
+            "tracked_changes": _dim("normalized", tc_count),
+            "ole": _dim("detected_only", total_ole, unsupported=True),
+            "smartart": _dim("detected_only", total_smartart, unsupported=True),
+            "complex_drawingml": _dim("detected_only", self._complex_drawingml_count, unsupported=True),
+            "vml": _dim("detected_only", self._vml_count, unsupported=True),
         }
         integrity_info = compute_ir_integrity(
             units,
@@ -1569,7 +1666,7 @@ class _DocxIRParser:
             "estimated_tokens": max(1, total_chars // 2),
             "head_preview": head_preview,
             "tail_preview": tail_preview,
-            "stats": {
+            "counts": {
                 **self.counts,
                 "unit_count": len(units),
                 "total_chars": total_chars,
@@ -1585,8 +1682,8 @@ class _DocxIRParser:
             "unavailable_objects": self.unavailable_objects,
             "outline": outline,
             "tables_index": tables_index,
-            "visuals_index": visuals_index,
-            "units_index": units_index,
+            "visual_assets": visuals_index,
+            "object_index": units_index,
             "warnings": self.warnings,
         }
         ir_structure = {
@@ -1598,7 +1695,7 @@ class _DocxIRParser:
             "completeness": completeness,
             "integrity": integrity_info,
             "tables_index": tables_index,
-            "visuals_index": visuals_index,
+            "visual_assets": visuals_index,
             "hyperlinks_index": self.hyperlinks_index,
             "bookmarks_index": self.bookmarks_index,
             "citation_index": citation_index,

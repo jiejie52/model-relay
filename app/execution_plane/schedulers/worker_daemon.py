@@ -29,7 +29,7 @@ from app.materials.provider_files import ProviderFileRegistry
 from app.persistence.object_storage import StorageRegistry
 from app.persistence.supabase_storage import SupabaseObjectStorage
 from app.protocol_adapters.registry import ProviderRegistry
-from app.protocol_adapters.factory import register_protocol_adapters
+from app.protocol_adapters.factory import build_provider_file_registry_for_gc, register_protocol_adapters
 from app.control_plane.catalog import RouteCatalog
 from app.execution_plane.route_resolver import RouteResolver
 from app.supabase import SupabaseBackend
@@ -81,6 +81,12 @@ class RelayWorker:
         self.errors = None
         self.queue = None
 
+        self.route_catalog = RouteCatalog.from_settings(settings, control_plane=self.control_plane)
+        self.config_snapshot = get_active_config_snapshot(
+            settings, control_plane=self.control_plane, catalog=self.route_catalog
+        )
+        verify_node_snapshot_compatibility(self.config_snapshot)
+
         if self.worker_role in {"all", "inference"}:
             self.materials = MaterialResolver(self.repo, self.storage, settings)
             self.fallback_storage = FallbackObjectStorage(self.repo, self.storage, settings)
@@ -99,11 +105,6 @@ class RelayWorker:
                 storage=self.storage,
                 retained_control_planes=configuration.retained,
             )
-            self.route_catalog = RouteCatalog.from_settings(settings, control_plane=self.control_plane)
-            self.config_snapshot = get_active_config_snapshot(
-                settings, control_plane=self.control_plane, catalog=self.route_catalog
-            )
-            verify_node_snapshot_compatibility(self.config_snapshot)
             self.route_resolver = RouteResolver(
                 settings=settings,
                 config_snapshot=self.config_snapshot,
@@ -125,6 +126,15 @@ class RelayWorker:
             )
             self.errors = RawErrorRecorder(self.repo, self.storage, settings)
             self.queue = QueueScheduler(self.runtime, self.errors, self.repo, settings)
+        elif self.worker_role == "material":
+            # Fault-domain isolation: mount only lightweight delete-capable file adapters for GC.
+            self.file_adapters, self.connection_assembly = build_provider_file_registry_for_gc(
+                settings=settings,
+                control_plane=self.control_plane,
+                repo=self.repo,
+                storage=self.storage,
+                retained_control_planes=configuration.retained,
+            )
 
         self.material_cpu_pool = None
         self.material_runner = None
@@ -137,7 +147,12 @@ class RelayWorker:
             self.material_runner = MaterialTaskRunner(
                 self.repo, self.storage, settings, cpu_pool=self.material_cpu_pool
             )
-            self.material_service = MaterialDataPlaneService(self.repo, self.storage, settings)
+            self.material_service = MaterialDataPlaneService(
+                self.repo,
+                self.storage,
+                settings,
+                provider_files=self.file_adapters,
+            )
             self.material_service.cpu_pool = self.material_cpu_pool
             self.material_service.runner = self.material_runner
         self._material_active_count = 0
@@ -684,7 +699,8 @@ class RelayWorker:
             )
 
     async def _maybe_reap_material_artifacts(self) -> None:
-        if not bool(getattr(settings, "material_gc_enabled", False)) or self.material_service is None:
+        gc_mode = getattr(settings, "effective_material_gc_mode", "off")
+        if gc_mode == "off" or self.material_service is None:
             return
         now = time.monotonic()
         interval = float(getattr(settings, "material_gc_interval_seconds", 600.0) or 600.0)
@@ -694,16 +710,28 @@ class RelayWorker:
         try:
             await self.material_service.reap_expired_material_artifacts(
                 batch_limit=int(getattr(settings, "material_gc_batch_limit", 100) or 100),
+                mode=gc_mode,
+                worker_id=self.worker_id,
             )
         except Exception as exc:
             body_text = str(getattr(exc, "body", "") or str(exc))
-            if ("mark_expired_materials_retiring_v1" in body_text or "PGRST202" in body_text) and not self._material_gc_schema_warned:
+            missing_rpc = any(
+                name in body_text
+                for name in (
+                    "mark_expired_materials_retiring_v1",
+                    "dry_run_material_gc_v1",
+                    "claim_retiring_materials_v1",
+                    "record_material_gc_failure_v1",
+                    "PGRST202",
+                )
+            )
+            if missing_rpc and not self._material_gc_schema_warned:
                 self._material_gc_schema_warned = True
                 log_warning(
                     logger,
                     "material_gc_rpc_unavailable",
                     worker_id=self.worker_id,
-                    migration="sql/025_material_queue_and_lifecycle_closure.sql",
+                    migration="sql/026_anchor_ttl_and_gc_closure.sql",
                     exception_type=type(exc).__name__,
                 )
                 return

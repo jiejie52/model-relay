@@ -531,8 +531,9 @@ class ResultCommitter:
 
     @staticmethod
     def _build_committed_anchor(snapshot, topology, binding, history, observation, request_row, upstream_handle):
-        from datetime import datetime, timedelta, timezone
+        from datetime import datetime, timezone
         from app.core.continuation_fingerprint import continuation_material_references, extend_native_prefix, native_prefix_chain
+        from app.core.continuation_ttl import compute_envelope
 
         def _parse_iso_utc(raw: str) -> datetime:
             dt = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
@@ -541,11 +542,11 @@ class ResultCommitter:
         occurrences = [occ for turn in history for occ in (turn.get("material_occurrences") or [])]
         recorded_at = observation.get("recorded_at")
         created_at = _parse_iso_utc(recorded_at) if recorded_at else utcnow()
-        expiry = created_at + timedelta(seconds=topology["retention_ttl_seconds"])
-        for occ in occurrences:
-            material_expiry = occ["binding"].get("expires_at")
-            if material_expiry:
-                expiry = min(expiry, _parse_iso_utc(material_expiry))
+        env = compute_envelope(
+            created_at=created_at,
+            retention_seconds=int(topology["retention_ttl_seconds"]),
+            occurrences=occurrences,
+        )
         chain = topology["turn_prefix_chain"]
         head = topology["parent_head_fingerprint"]
         if snapshot.get("protocol") == "gemini_interactions" and native_prefix_chain(head, history[:-1]) != chain:
@@ -574,7 +575,8 @@ class ResultCommitter:
             "protocol": snapshot.get("protocol"),
             "model": snapshot.get("model"),
             "max_active_anchors_per_session": max(1, int(topology.get("max_active_anchors_per_session") or 128)),
-            "expires_at": expiry.isoformat(),
+            "expires_at": env.expires_at.isoformat(),
+            "metadata": {"ttl_limited_by": env.limited_by},
         }
 
     _interactions_anchor = _build_committed_anchor

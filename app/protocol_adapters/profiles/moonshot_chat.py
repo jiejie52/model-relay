@@ -206,7 +206,9 @@ class MoonshotChatAdapter:
             for slot in sealed_parts:
                 skind = slot.get("kind")
                 if skind == "text":
-                    interleaved_parts.append({"type": "text", "text": str(slot.get("text") or "")})
+                    from app.materials.resolver import resolve_sealed_text_slot
+
+                    interleaved_parts.append({"type": "text", "text": resolve_sealed_text_slot(slot)})
                     continue
                 if skind != "material_ref":
                     continue
@@ -221,12 +223,7 @@ class MoonshotChatAdapter:
                 purpose = str(binding.get("purpose") or "")
                 uri = str(binding.get("external_uri") or "")
                 mime = str(binding.get("content_type") or slot.get("content_type") or "image/png").split(";", 1)[0].strip().lower()
-                if uri.startswith("ms://"):
-                    if purpose == "video":
-                        interleaved_parts.append({"type": "video_url", "video_url": {"url": uri}})
-                    else:
-                        interleaved_parts.append({"type": "image_url", "image_url": {"url": uri}})
-                elif mime.startswith("image/"):
+                if binding.get("representation") == "kimi_inline_image" or (not uri.startswith("ms://") and mime.startswith("image/")):
                     resolved = await self.materials.resolve_frozen(
                         binding,
                         tenant_id=context.tenant_id,
@@ -241,6 +238,11 @@ class MoonshotChatAdapter:
                         )
                     encoded = base64.b64encode(data).decode("ascii")
                     interleaved_parts.append({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{encoded}"}})
+                elif uri.startswith("ms://"):
+                    if purpose == "video":
+                        interleaved_parts.append({"type": "video_url", "video_url": {"url": uri}})
+                    else:
+                        interleaved_parts.append({"type": "image_url", "image_url": {"url": uri}})
                 elif (
                     mime.startswith("text/")
                     or binding.get("projection_object_id")

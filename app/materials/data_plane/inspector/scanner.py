@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import time
@@ -11,6 +12,8 @@ from app.persistence.object_storage import ObjectIntegrityError, ObjectLocation,
 from app.v2_repository import RelayV2Repository
 
 _DANGEROUS_QUANTIFIER_RE = re.compile(r"\((?:[^()\\]|\\.)*[+*](?:[^()\\]|\\.)*\)\s*(?:[+*]|\{\d+,)")
+_DANGEROUS_ALT_QUANTIFIER_RE = re.compile(r"\((?:[^()\\]|\\.)*\|(?:[^()\\]|\\.)*\)\s*(?:[+*]|\{\d+,)")
+_DANGEROUS_BACKREF_QUANTIFIER_RE = re.compile(r"\\[1-9]\s*(?:[+*]|\{\d+,)")
 
 
 def _compile_rule(
@@ -49,10 +52,14 @@ def _compile_rule(
             "hits": 0,
         }
 
-    if _DANGEROUS_QUANTIFIER_RE.search(pattern):
+    if (
+        _DANGEROUS_QUANTIFIER_RE.search(pattern)
+        or _DANGEROUS_ALT_QUANTIFIER_RE.search(pattern)
+        or _DANGEROUS_BACKREF_QUANTIFIER_RE.search(pattern)
+    ):
         raise ParseValidationError(
             "SCAN_PATTERN_UNSAFE",
-            f"Rule {rule_id!r} contains a nested quantifier pattern rejected to prevent ReDoS",
+            f"Rule {rule_id!r} contains a nested/alternation/backreference quantifier pattern rejected to prevent ReDoS",
             status_code=400,
         )
     flags = 0
@@ -89,6 +96,91 @@ def _iter_literal_spans(text: str, needle: str, *, needle_len: int, ignore_case:
         spans.append((idx, idx + needle_len))
         start = idx + max(1, needle_len)
     return spans
+
+
+def _scan_units_sync(
+    *,
+    mid: str,
+    units: list[dict[str, Any]],
+    compiled_rules: list[dict[str, Any]],
+    deadline: float,
+    total_timeout: float,
+    unit_timeout: float,
+    ctx_win: int,
+    max_m: int,
+    current_match_count: int,
+) -> tuple[list[dict[str, Any]], int, bool]:
+    """Run CPU-bound regex/literal matching in a worker thread with hard deadline checks."""
+    local_matches: list[dict[str, Any]] = []
+    scanned_units = 0
+    truncated = False
+    for unit in units:
+        if time.monotonic() >= deadline:
+            raise ParseValidationError("SCAN_TIMEOUT", f"Scan exceeded total budget ({total_timeout:.1f}s)", status_code=408)
+        scanned_units += 1
+        text = str(unit.get("text") or "")
+        if not text:
+            continue
+        obj_type = str(unit.get("kind") or "text").lower()
+        for rule_idx, rule in enumerate(compiled_rules):
+            if rule["hits"] >= rule["max_hits"]:
+                continue
+            allowed_types = rule["target_object_types"]
+            if allowed_types is not None and obj_type not in allowed_types:
+                continue
+            spans: list[tuple[int, int]] = []
+            if rule["mode"] == "literal":
+                spans = _iter_literal_spans(
+                    text,
+                    rule["needle"],
+                    needle_len=rule["needle_len"],
+                    ignore_case=rule["ignore_case"],
+                )
+            else:
+                remaining_s = deadline - time.monotonic()
+                if remaining_s <= 0:
+                    raise ParseValidationError("SCAN_TIMEOUT", f"Scan exceeded total budget ({total_timeout:.1f}s)", status_code=408)
+                try:
+                    for m in rule["compiled"].finditer(text, timeout=min(unit_timeout, max(0.001, remaining_s))):
+                        spans.append((m.start(), m.end()))
+                        if (rule["hits"] + len(spans)) >= rule["max_hits"] or (current_match_count + len(local_matches) + len(spans)) >= max_m:
+                            break
+                except TimeoutError as exc:
+                    raise ParseValidationError(
+                        "SCAN_REGEX_TIMEOUT",
+                        f"Rule {rule['rule_id']!r} exceeded per-unit CPU budget",
+                        status_code=408,
+                    ) from exc
+            for s_idx, e_idx in spans:
+                if rule["hits"] >= rule["max_hits"]:
+                    break
+                w_start = max(0, s_idx - ctx_win)
+                w_end = min(len(text), e_idx + ctx_win)
+                excerpt = text[w_start:w_end][:240]
+                local_matches.append(
+                    {
+                        "material_id": mid,
+                        "rule_id": rule["rule_id"],
+                        "unit_id": unit.get("unit_id"),
+                        "unit_index": unit.get("unit_index"),
+                        "source_ref": unit.get("source_ref"),
+                        "object_type": obj_type,
+                        "section_id": unit.get("section_id"),
+                        "pattern_index": rule_idx,
+                        "char_span": [s_idx, e_idx],
+                        "excerpt": excerpt,
+                        "snippet": excerpt,
+                    }
+                )
+                rule["hits"] += 1
+                if (current_match_count + len(local_matches)) >= max_m:
+                    truncated = True
+                    break
+            if truncated:
+                break
+        if truncated:
+            break
+    return local_matches, scanned_units, truncated
 
 
 class MaterialScanner:
@@ -232,77 +324,36 @@ class MaterialScanner:
         truncated = False
         scanned_units = 0
 
+        from app.materials.status import UNUSABLE_TERMINAL_OR_RETIRING, is_material_retiring
+
         for mid in material_ids:
             if time.monotonic() >= deadline:
                 raise ParseValidationError("SCAN_TIMEOUT", f"Scan exceeded total budget ({total_timeout:.1f}s)", status_code=408)
             row = mat_map.get(mid)
             if not row:
                 raise ParseValidationError("SCAN_MATERIAL_NOT_FOUND", f"Material {mid} not found", status_code=404)
+            if is_material_retiring(row):
+                raise ParseValidationError("MATERIAL_RETIRING", f"Material {mid} is retiring and cannot be scanned", status_code=409)
+            if row.get("status") in UNUSABLE_TERMINAL_OR_RETIRING:
+                raise ParseValidationError("MATERIAL_NOT_USABLE", f"Material {mid} is not usable (status={row.get('status')})", status_code=409)
 
             units = await self._load_scannable_units(row, tenant_id=tenant_id, conversation_hash=conversation_hash)
-            for unit in units:
-                if time.monotonic() >= deadline:
-                    raise ParseValidationError("SCAN_TIMEOUT", f"Scan exceeded total budget ({total_timeout:.1f}s)", status_code=408)
-                scanned_units += 1
-                text = str(unit.get("text") or "")
-                if not text:
-                    continue
-                obj_type = str(unit.get("kind") or "text").lower()
-                for rule_idx, rule in enumerate(compiled_rules):
-                    if rule["hits"] >= rule["max_hits"]:
-                        continue
-                    allowed_types = rule["target_object_types"]
-                    if allowed_types is not None and obj_type not in allowed_types:
-                        continue
-                    spans: list[tuple[int, int]] = []
-                    if rule["mode"] == "literal":
-                        spans = _iter_literal_spans(
-                            text,
-                            rule["needle"],
-                            needle_len=rule["needle_len"],
-                            ignore_case=rule["ignore_case"],
-                        )
-                    else:
-                        try:
-                            for m in rule["compiled"].finditer(text, timeout=unit_timeout):
-                                spans.append((m.start(), m.end()))
-                                if (rule["hits"] + len(spans)) >= rule["max_hits"] or (len(matches) + len(spans)) >= max_m:
-                                    break
-                        except TimeoutError as exc:
-                            raise ParseValidationError(
-                                "SCAN_REGEX_TIMEOUT",
-                                f"Rule {rule['rule_id']!r} exceeded per-unit CPU budget",
-                                status_code=408,
-                            ) from exc
-                    for s_idx, e_idx in spans:
-                        if rule["hits"] >= rule["max_hits"]:
-                            break
-                        w_start = max(0, s_idx - ctx_win)
-                        w_end = min(len(text), e_idx + ctx_win)
-                        excerpt = text[w_start:w_end][:240]
-                        matches.append(
-                            {
-                                "material_id": mid,
-                                "rule_id": rule["rule_id"],
-                                "unit_id": unit.get("unit_id"),
-                                "unit_index": unit.get("unit_index"),
-                                "source_ref": unit.get("source_ref"),
-                                "object_type": obj_type,
-                                "section_id": unit.get("section_id"),
-                                "pattern_index": rule_idx,
-                                "char_span": [s_idx, e_idx],
-                                "excerpt": excerpt,
-                                "snippet": excerpt,
-                            }
-                        )
-                        rule["hits"] += 1
-                        if len(matches) >= max_m:
-                            truncated = True
-                            break
-                    if truncated:
-                        break
-                if truncated:
-                    break
+            local_matches, local_scanned, local_truncated = await asyncio.to_thread(
+                _scan_units_sync,
+                mid=mid,
+                units=units,
+                compiled_rules=compiled_rules,
+                deadline=deadline,
+                total_timeout=total_timeout,
+                unit_timeout=unit_timeout,
+                ctx_win=ctx_win,
+                max_m=max_m,
+                current_match_count=len(matches),
+            )
+            matches.extend(local_matches)
+            scanned_units += local_scanned
+            if local_truncated:
+                truncated = True
             del units
             if truncated:
                 break

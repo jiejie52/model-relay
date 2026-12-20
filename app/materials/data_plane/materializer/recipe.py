@@ -8,7 +8,7 @@ from app.core.idempotency import stable_hash
 from app.materials.data_plane.parsing.integrity import ParseValidationError
 
 RECIPE_SCHEMA_VERSION = "relay-recipe/1"
-MATERIALIZER_VERSION = "materializer/1.1"
+MATERIALIZER_VERSION = "materializer/1.2"
 _SAFE_TAG_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,40}$")
 _SAFE_ATTR_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]{0,63}$")
 _MAX_ATTR_VALUE_CHARS = 256
@@ -53,22 +53,36 @@ def validate_wrap_attrs(attrs: dict[str, Any] | None) -> dict[str, str]:
     return out
 
 
-def format_open_tag(tag: str, attrs: dict[str, str] | None = None) -> str:
+def format_open_tag(tag: str, attrs: dict[str, str] | None = None, *, style: str = "bracket") -> str:
+    open_ch, close_ch = ("[", "]") if style != "xml" else ("<", ">")
     if not attrs:
-        return f"<{tag}>"
+        return f"{open_ch}{tag}{close_ch}"
     rendered = " ".join(f'{k}="{_escape_attr_value(v)}"' for k, v in sorted(attrs.items()))
-    return f"<{tag} {rendered}>"
+    return f"{open_ch}{tag} {rendered}{close_ch}"
 
 
-def format_close_tag(tag: str) -> str:
-    return f"</{tag}>"
+def format_close_tag(tag: str, *, style: str = "bracket") -> str:
+    return f"[/{tag}]" if style != "xml" else f"</{tag}>"
 
 
-def neutralize_closing_tag(text: str, tag: str | None) -> str:
+def neutralize_closing_tag(text: str, tag: str | None, *, style: str = "bracket") -> str:
     if not tag or not text:
         return text
-    pattern = re.compile(rf"</\s*{re.escape(tag)}\s*>", re.IGNORECASE)
-    return pattern.sub(lambda m: m.group(0).replace("<", "&lt;").replace(">", "&gt;"), text)
+    esc = re.escape(tag)
+    # Neutralize both bracket and XML closing forms to avoid container breakout.
+    text = re.sub(
+        rf"\[/\s*{esc}\s*\]",
+        lambda m: m.group(0).replace("[", "\\[").replace("]", "\\]"),
+        text,
+        flags=re.IGNORECASE,
+    )
+    text = re.sub(
+        rf"</\s*{esc}\s*>",
+        lambda m: m.group(0).replace("<", "&lt;").replace(">", "&gt;"),
+        text,
+        flags=re.IGNORECASE,
+    )
+    return text
 
 
 def _normalize_output_mode(recipe: dict[str, Any]) -> str:
@@ -146,6 +160,22 @@ def normalize_recipe(
     if on_missing_visual not in {"partial", "fail_closed"}:
         raise ParseValidationError("RECIPE_INVALID_POLICY", "on_missing_visual must be partial or fail_closed", status_code=422)
 
+    raw_purpose = str(recipe.get("purpose") or "archive").strip().lower()
+    if raw_purpose not in {"archive", "inference_input"}:
+        raise ParseValidationError(
+            "RECIPE_INVALID_PURPOSE",
+            "recipe.purpose must be 'archive' or 'inference_input'",
+            status_code=422,
+        )
+
+    wrap_style = str(recipe.get("wrap_style") or "bracket").strip().lower()
+    if wrap_style not in {"bracket", "xml"}:
+        raise ParseValidationError(
+            "RECIPE_INVALID_WRAP_STYLE",
+            "recipe.wrap_style must be 'bracket' or 'xml'",
+            status_code=422,
+        )
+
     normalized_sources: list[dict[str, Any]] = []
     for item in raw_sources:
         if not isinstance(item, dict):
@@ -212,6 +242,8 @@ def normalize_recipe(
     return {
         "schema_version": RECIPE_SCHEMA_VERSION,
         "output_mode": output_mode,
+        "purpose": raw_purpose,
+        "wrap_style": wrap_style,
         "max_part_bytes": max_part_bytes,
         "on_missing_visual": on_missing_visual,
         "sources": normalized_sources,

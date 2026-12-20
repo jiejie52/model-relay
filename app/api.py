@@ -201,6 +201,7 @@ async def lifespan(_: FastAPI):
         settings,
         http_client=material_wake_client,
         owns_http_client=material_wake_client is not None,
+        provider_files=file_adapters,
     )
 
     app.state.settings = settings
@@ -292,14 +293,11 @@ async def _redacted_validation_exception_handler(request: Request, exc: RequestV
 async def relay_http_logging(request: Request, call_next):
     start_ms = now_ms()
     wake_notifier = getattr(app.state, "worker_wake_notifier", None)
-    is_read_only_data_plane = (
-        request.url.path.startswith("/v2/materials") and request.method in {"GET", "HEAD"}
-    )
+    is_data_plane_request = request.url.path.startswith("/v2/materials")
     should_wake_worker = settings.worker_follow_api_enabled
     # Material worker wake is triggered precisely at async task enqueue sites inside
-    # MaterialDataPlaneService. Here we avoid waking the inference worker on read-only
-    # material manifest/task polling while keeping non-GET material ingress visible.
-    if should_wake_worker and wake_notifier is not None and not is_read_only_data_plane:
+    # MaterialDataPlaneService; never wake the inference worker on /v2/materials traffic.
+    if should_wake_worker and wake_notifier is not None and not is_data_plane_request:
         wake_notifier.notify(reason="api-request-start")
     try:
         response = await call_next(request)

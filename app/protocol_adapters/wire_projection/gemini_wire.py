@@ -103,7 +103,9 @@ def project_current_user_content(
         for slot in sealed_ordered_parts:
             skind = slot.get("kind")
             if skind == "text":
-                parts.append({"text": str(slot.get("text") or "")})
+                from app.materials.resolver import resolve_sealed_text_slot
+
+                parts.append({"text": resolve_sealed_text_slot(slot)})
             elif skind == "material_ref":
                 mid = str(slot.get("material_id") or "")
                 binding = by_id.get(mid)

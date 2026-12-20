@@ -47,6 +47,13 @@ class MaterialPrefetchCache:
         self.remaining_reads_by_object_id = None
         self.sealed_for_dispatch = False
 
+    def evict_prefixed_uncounted(self, prefix: str, keep_object_ids: set[str]) -> None:
+        """Immediately release cached buffers matching ``prefix`` that will not be read again."""
+        for oid in list(self.bytes_by_object_id.keys()):
+            if oid.startswith(prefix) and oid not in keep_object_ids:
+                self.bytes_by_object_id.pop(oid, None)
+                self.verified_object_ids.discard(oid)
+
 
 _ACTIVE_IO_CACHE: ContextVar[MaterialPrefetchCache | None] = ContextVar(
     "relay_material_io_cache", default=None
@@ -55,6 +62,68 @@ _ACTIVE_IO_CACHE: ContextVar[MaterialPrefetchCache | None] = ContextVar(
 
 def current_material_io_cache() -> MaterialPrefetchCache | None:
     return _ACTIVE_IO_CACHE.get()
+
+
+def read_prefetched_text_slice(
+    object_id: str,
+    text_slice: tuple[int, int] | list[int],
+    expected_sha256: str,
+) -> str:
+    """Read and verify a sealed composite text slice purely from prefetched memory.
+
+    Never touches object storage. Once ``arm_single_dispatch_budget`` has armed
+    ``remaining_reads_by_object_id``, decrements the slot counter and evicts the
+    buffer immediately when the final expected read completes.
+    """
+    from app.protocol_adapters.base import ProviderRequestError
+
+    cache = _ACTIVE_IO_CACHE.get()
+    if cache is None or object_id not in cache.bytes_by_object_id:
+        raise ProviderRequestError(
+            "POST_SEAL_STORAGE_READ_FORBIDDEN",
+            f"Composite text buffer {object_id} missing from sealed prefetch cache",
+        )
+    buf = cache.bytes_by_object_id[object_id]
+    try:
+        start, end = int(text_slice[0]), int(text_slice[1])
+    except (TypeError, ValueError, IndexError) as exc:
+        raise ProviderRequestError(
+            "MATERIAL_INTEGRITY_MISMATCH",
+            f"Invalid composite text slice bounds for {object_id}",
+        ) from exc
+    if start < 0 or end < start or end > len(buf):
+        raise ProviderRequestError(
+            "MATERIAL_INTEGRITY_MISMATCH",
+            f"Composite text slice out of bounds for {object_id}[{start}:{end}]",
+        )
+    chunk = buf[start:end]
+    actual_sha = hashlib.sha256(chunk).hexdigest()
+    if not expected_sha256 or actual_sha != str(expected_sha256):
+        raise ProviderRequestError(
+            "MATERIAL_INTEGRITY_MISMATCH",
+            f"Sealed composite text slice sha256 mismatch for {object_id}[{start}:{end}]",
+        )
+    if cache.remaining_reads_by_object_id is not None and object_id in cache.remaining_reads_by_object_id:
+        left = cache.remaining_reads_by_object_id[object_id] - 1
+        if left <= 0:
+            cache.remaining_reads_by_object_id.pop(object_id, None)
+            cache.verified_object_ids.discard(object_id)
+            cache.bytes_by_object_id.pop(object_id, None)
+        else:
+            cache.remaining_reads_by_object_id[object_id] = left
+    return bytes(chunk).decode("utf-8")
+
+
+def resolve_sealed_text_slot(slot: dict[str, Any]) -> str:
+    """Resolve a ``kind='text'`` slot from ``sealed_ordered_parts`` without storage I/O."""
+    text_oid = slot.get("text_object_id")
+    if text_oid:
+        return read_prefetched_text_slice(
+            str(text_oid),
+            slot.get("text_slice") or (0, 0),
+            str(slot.get("text_sha256") or ""),
+        )
+    return str(slot.get("text") or "")
 
 
 def arm_current_prefetched_read_budget(object_read_counts: dict[str, int]) -> None:
@@ -243,6 +312,7 @@ class MaterialResolver:
 
         meta_object_ids: list[str] = []
         byte_targets: list[tuple[str, str, str | None]] = []
+        inline_binding_bytes = 0
 
         for mid in material_ids:
             binding = by_id.get(mid) or {}
@@ -252,7 +322,15 @@ class MaterialResolver:
             rep = str(binding.get("representation") or binding.get("binding_kind") or "")
             purpose = str(binding.get("purpose") or "")
 
-            if rep in {"gemini_files", "gemini_external_url", "gemini_file_uri", "gemini_inline_data"} or binding.get("inline_data") is not None:
+            if rep == "gemini_inline_data" or binding.get("inline_data") is not None:
+                b64_payload = binding.get("inline_data")
+                meta = binding.get("metadata") if isinstance(binding.get("metadata"), dict) else {}
+                if isinstance(b64_payload, str) and b64_payload:
+                    inline_binding_bytes += (len(b64_payload) * 3) // 4
+                elif meta.get("size_bytes") is not None:
+                    inline_binding_bytes += max(0, int(meta["size_bytes"]))
+                continue
+            if rep in {"gemini_files", "gemini_external_url", "gemini_file_uri"}:
                 continue
             if rep == "responses_external_url" and str(binding.get("external_uri") or "").startswith(("http://", "https://")):
                 if binding.get("object_id"):
@@ -324,15 +402,23 @@ class MaterialResolver:
             seen_oids.add(oid)
             dedup_byte_items.append((owner_key, obj, expected_sha))
 
-        if not dedup_byte_items:
-            return
-
-        for _, obj, expected_sha in dedup_byte_items:
-            if expected_sha and obj.get("sha256") != expected_sha:
-                raise ProviderRequestError(
-                    "MATERIAL_INTEGRITY_MISMATCH",
-                    f"Frozen object identity mismatch during pre-dispatch check: {obj.get('id')}",
-                )
+        is_composite = (
+            getattr(state, "sealed_ordered_parts", None) is not None
+            or getattr(state, "composite_expansion", None) is not None
+        )
+        composite_text_bytes = 0
+        seen_text_oids: set[str] = set()
+        for slot in (getattr(state, "sealed_ordered_parts", None) or ()):
+            if isinstance(slot, dict) and slot.get("kind") == "text":
+                toid = str(slot.get("text_object_id") or "")
+                if toid and toid not in seen_text_oids:
+                    seen_text_oids.add(toid)
+                    buf = cache.bytes_by_object_id.get(toid)
+                    composite_text_bytes += len(buf) if buf is not None else max(0, int(slot.get("text_byte_len") or 0))
+                elif not toid and slot.get("text"):
+                    composite_text_bytes += len(str(slot["text"]).encode("utf-8"))
+        if composite_text_bytes == 0 and isinstance(getattr(state, "composite_expansion", None), dict):
+            composite_text_bytes = max(0, int(state.composite_expansion.get("composite_text_bytes") or 0))
 
         max_total = int(
             getattr(self.settings, "material_prefetch_max_total_bytes", 64 * 1024 * 1024)
@@ -343,11 +429,26 @@ class MaterialResolver:
             or 64 * 1024 * 1024
         )
         total_bytes = sum(max(0, int(obj.get("size_bytes") or 0)) for _, obj, _ in dedup_byte_items)
-        if getattr(state, "sealed_ordered_parts", None) is not None and total_bytes > inline_budget:
+        effective_composite_bytes = total_bytes + inline_binding_bytes + composite_text_bytes
+        if is_composite and effective_composite_bytes > inline_budget:
             raise ProviderRequestError(
                 "MATERIAL_INLINE_PREFETCH_BUDGET_EXCEEDED",
-                f"Composite inline prefetch bytes ({total_bytes}) exceed safety budget ({inline_budget})",
+                (
+                    f"Composite inline prefetch bytes ({effective_composite_bytes}: "
+                    f"text={composite_text_bytes}, inline_bindings={inline_binding_bytes}, fetch={total_bytes}) "
+                    f"exceed safety budget ({inline_budget})"
+                ),
             )
+        if not dedup_byte_items:
+            return
+
+        for _, obj, expected_sha in dedup_byte_items:
+            if expected_sha and obj.get("sha256") != expected_sha:
+                raise ProviderRequestError(
+                    "MATERIAL_INTEGRITY_MISMATCH",
+                    f"Frozen object identity mismatch during pre-dispatch check: {obj.get('id')}",
+                )
+
         if total_bytes > max_total:
             return
 

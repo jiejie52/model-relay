@@ -96,9 +96,11 @@ async def project_responses_current_user_item(
             })
 
     if sealed_ordered_parts is not None:
+        from app.materials.resolver import resolve_sealed_text_slot
+
         for slot in sealed_ordered_parts:
             if slot.get("kind") == "text":
-                content.append({"type": "input_text", "text": str(slot.get("text") or "")})
+                content.append({"type": "input_text", "text": resolve_sealed_text_slot(slot)})
             elif slot.get("kind") == "material_ref":
                 await _append_material_part(str(slot.get("material_id") or ""))
     else:

@@ -2118,6 +2118,98 @@ class RelayV2Repository(RelayRepository):
             limit=min(1000, max(1, int(limit))),
         )
 
+    async def dry_run_material_gc_v1(self, *, batch_limit: int = 100) -> list[dict[str, Any]]:
+        raw = await self.backend.rpc(
+            "dry_run_material_gc_v1",
+            {"p_batch_limit": min(1000, max(1, int(batch_limit)))},
+        )
+        return raw if isinstance(raw, list) else []
+
+    async def extend_material_leases_v1(
+        self,
+        *,
+        tenant_id: str,
+        conversation_hash: str,
+        material_ids: list[str],
+        until_iso: str,
+    ) -> int:
+        dedup = list(dict.fromkeys(str(mid) for mid in material_ids if mid))
+        if not dedup:
+            return 0
+        raw = await self.backend.rpc(
+            "extend_material_leases_v1",
+            {
+                "p_tenant_id": str(tenant_id),
+                "p_conversation_hash": str(conversation_hash),
+                "p_material_ids": dedup,
+                "p_until": str(until_iso),
+            },
+        )
+        return int(raw or 0)
+
+    async def claim_retiring_materials_v1(
+        self,
+        *,
+        batch_limit: int = 100,
+        worker_id: str = "gc-worker",
+        lease_seconds: int = 120,
+        max_attempts: int = 8,
+    ) -> list[dict[str, Any]]:
+        raw = await self.backend.rpc(
+            "claim_retiring_materials_v1",
+            {
+                "p_batch_limit": min(1000, max(1, int(batch_limit))),
+                "p_worker_id": str(worker_id),
+                "p_lease_seconds": max(15, min(1800, int(lease_seconds))),
+                "p_max_attempts": max(1, min(50, int(max_attempts))),
+            },
+        )
+        return raw if isinstance(raw, list) else []
+
+    async def record_material_gc_failure_v1(
+        self,
+        *,
+        material_id: str,
+        worker_id: str,
+        error: str,
+        max_attempts: int = 8,
+        backoff_seconds: int = 60,
+    ) -> bool:
+        result = await self.backend.rpc(
+            "record_material_gc_failure_v1",
+            {
+                "p_material_id": str(material_id),
+                "p_worker_id": str(worker_id),
+                "p_error": str(error)[:512],
+                "p_max_attempts": max(1, min(50, int(max_attempts))),
+                "p_backoff_seconds": max(10, min(3600, int(backoff_seconds))),
+            },
+        )
+        return bool(result)
+
+    async def list_provider_bindings_for_material(self, material_id: str) -> list[dict[str, Any]]:
+        return await self.backend.select(
+            "provider_material_bindings",
+            filters={"material_id": f"eq.{material_id}"},
+            order="generation.desc",
+            limit=100,
+        )
+
+    async def delete_provider_binding_if_unpinned(self, binding_id: str) -> bool:
+        pins = await self.backend.select(
+            "relay_material_pins",
+            filters={
+                "provider_binding_id": f"eq.{binding_id}",
+                "status": "in.(active,held)",
+            },
+            select="request_id",
+            limit=1,
+        )
+        if pins:
+            return False
+        await self.backend.delete("provider_material_bindings", filters={"id": f"eq.{binding_id}"})
+        return True
+
     async def is_object_referenced_by_active_material(
         self,
         object_id: str,

@@ -66,15 +66,30 @@ def _expected_dispatch_object_reads(state) -> dict[str, int]:
         return {}
     by_id = {str(b.get("material_id")): b for b in state.sealed_bundle.material_bindings}
     sealed_parts = getattr(state.sealed_bundle, "sealed_ordered_parts", None)
+    effective_proto = str(
+        state.snapshot.get("effective_wire_protocol") or state.snapshot.get("protocol") or ""
+    ).strip().lower()
+    physical = getattr(state.sealed_bundle, "provider_physical_plan", None)
+    gemini_native_already_projected = (
+        effective_proto == "gemini_native"
+        and isinstance(physical, dict)
+        and isinstance((physical.get("full_uncached_payload") or {}).get("contents"), list)
+    )
+    counts: dict[str, int] = {}
     if sealed_parts is not None:
         target_ids = [
             str(slot["material_id"])
             for slot in sealed_parts
             if isinstance(slot, dict) and slot.get("kind") == "material_ref" and slot.get("material_id")
         ]
+        if not gemini_native_already_projected:
+            for slot in sealed_parts:
+                if isinstance(slot, dict) and slot.get("kind") == "text" and slot.get("text_object_id"):
+                    toid = str(slot["text_object_id"])
+                    if toid in cache.bytes_by_object_id:
+                        counts[toid] = counts.get(toid, 0) + 1
     else:
         target_ids = [str(material_id) for material_id in state.sealed_bundle.material_ids]
-    counts: dict[str, int] = {}
     for mid in target_ids:
         binding = by_id.get(mid) or {}
         meta = binding.get("metadata") if isinstance(binding.get("metadata"), dict) else {}
@@ -208,7 +223,11 @@ class ControlledInvoker:
         )
         try:
             state.wire["phase"] = "inference"
-            arm_current_prefetched_read_budget(_expected_dispatch_object_reads(state))
+            expected_reads = _expected_dispatch_object_reads(state)
+            arm_current_prefetched_read_budget(expected_reads)
+            io_cache = current_material_io_cache()
+            if io_cache is not None:
+                io_cache.evict_prefixed_uncounted("composite_text:", set(expected_reads.keys()))
             with response_capture_scope(diagnostics), wire_context(state.wire):
                 try:
                     result = await adapter.execute(

@@ -56,10 +56,12 @@ class MaterialDataPlaneService:
         *,
         http_client: httpx.AsyncClient | None = None,
         owns_http_client: bool = False,
+        provider_files: Any = None,
     ) -> None:
         self.repo = repo
         self.storage = storage
         self.settings = settings
+        self.provider_files = provider_files
         self.cpu_pool = MaterialCpuPool(settings)
         self.runner = MaterialTaskRunner(repo, storage, settings, cpu_pool=self.cpu_pool)
         self.scanner = MaterialScanner(repo, storage, settings)
@@ -475,8 +477,12 @@ class MaterialDataPlaneService:
             tenant_id=tenant_id,
             conversation_hash=conversation_hash,
         )
+        from app.materials.status import is_material_retiring
+
         if not mat:
             raise ParseValidationError("MATERIAL_NOT_FOUND", f"Material {material_id} not found", status_code=404)
+        if is_material_retiring(mat):
+            raise ParseValidationError("MATERIAL_RETIRING", f"Material {material_id} is retiring and cannot be read", status_code=409)
 
         status = str(mat.get("parse_status") or "none")
         out: dict[str, Any] = {
@@ -638,13 +644,65 @@ class MaterialDataPlaneService:
             raise ParseValidationError("MATERIAL_TASK_NOT_FOUND", f"Material task {task_id} not found", status_code=404)
         return row
 
-    async def reap_expired_material_artifacts(self, *, batch_limit: int | None = None) -> dict[str, int]:
-        """4-step idempotent GC: retiring -> delete storage -> soft-delete row -> purge expired tasks."""
+    async def reap_expired_material_artifacts(
+        self,
+        *,
+        batch_limit: int | None = None,
+        mode: str = "enforce",
+        worker_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Idempotent GC with dry_run inspection, retiring claim/backoff, provider cleanup, and metadata reap."""
         limit = int(batch_limit or getattr(self.settings, "material_gc_batch_limit", 100) or 100)
+        gc_mode = str(mode or "enforce").strip().lower()
+        if gc_mode == "dry_run":
+            candidates = await self.repo.dry_run_material_gc_v1(batch_limit=limit)
+            eligible = [c for c in candidates if c.get("blocked_reason") == "eligible"]
+            blocked_counts: dict[str, int] = {}
+            for c in candidates:
+                reason = str(c.get("blocked_reason") or "unknown")
+                if reason != "eligible":
+                    blocked_counts[reason] = blocked_counts.get(reason, 0) + 1
+            for c in eligible:
+                log_info(
+                    logger,
+                    "material_gc_would_retire",
+                    material_id=c.get("material_id"),
+                    material_kind=c.get("material_kind"),
+                    expires_at=c.get("expires_at"),
+                )
+            summary: dict[str, Any] = {
+                "mode": "dry_run",
+                "eligible_count": len(eligible),
+                "blocked_counts": blocked_counts,
+                "marked_retiring_count": 0,
+                "deleted_material_count": 0,
+                "deleted_object_count": 0,
+                "deleted_provider_binding_count": 0,
+                "purged_task_count": 0,
+                "failed_count": 0,
+                "stuck_count": 0,
+            }
+            if eligible or blocked_counts:
+                log_info(logger, "material_gc_dry_run_summary", **summary)
+            return summary
+
+        claim_owner = str(worker_id or f"gc-{uuid4().hex[:12]}")
+        max_attempts = int(getattr(self.settings, "material_gc_max_attempts", 8) or 8)
+        lease_seconds = int(getattr(self.settings, "material_gc_lease_seconds", 120) or 120)
+        backoff_seconds = int(getattr(self.settings, "material_gc_backoff_seconds", 60) or 60)
+
         marked = await self.repo.mark_expired_materials_retiring_v1(batch_limit=limit)
-        retiring_rows = await self.repo.list_retiring_materials(limit=limit)
+        retiring_rows = await self.repo.claim_retiring_materials_v1(
+            batch_limit=limit,
+            worker_id=claim_owner,
+            lease_seconds=lease_seconds,
+            max_attempts=max_attempts,
+        )
         deleted_materials = 0
         deleted_objects = 0
+        deleted_provider_bindings = 0
+        failed_count = 0
+        stuck_count = 0
 
         for mat in retiring_rows:
             mid = str(mat["id"])
@@ -664,9 +722,12 @@ class MaterialDataPlaneService:
                 candidate_oids.append(str(fallback["object_id"]))
 
             storage_ok = True
+            last_err = ""
+            unreferenced_oids: list[str] = []
             for oid in candidate_oids:
                 if await self.repo.is_object_referenced_by_active_material(oid, exclude_material_id=mid):
                     continue
+                unreferenced_oids.append(oid)
                 obj = await self.repo.get_object(oid)
                 if not obj:
                     continue
@@ -680,20 +741,161 @@ class MaterialDataPlaneService:
                     if status_code == 404 or "not found" in body or "no such" in body:
                         continue
                     storage_ok = False
+                    last_err = f"object_delete:{oid}:{type(exc).__name__}:{exc}"
                     log_warning(logger, "material_gc_object_delete_failed", material_id=mid, object_id=oid, exc_info=True)
                     break
 
-            if storage_ok and await self.repo.finalize_deleted_material_v1(mid):
+            if not storage_ok:
+                failed_count += 1
+                stuck = await self.repo.record_material_gc_failure_v1(
+                    material_id=mid,
+                    worker_id=claim_owner,
+                    error=last_err,
+                    max_attempts=max_attempts,
+                    backoff_seconds=backoff_seconds,
+                )
+                if stuck:
+                    stuck_count += 1
+                    log_warning(
+                        logger,
+                        "material_gc_stuck",
+                        material_id=mid,
+                        attempts=int(mat.get("gc_attempts") or 0) + 1,
+                        error_message=last_err[:256],
+                    )
+                continue
+
+            # Provider-side file & binding cleanup before finalizing soft deletion.
+            provider_cleanup_ok = True
+            if hasattr(self.repo, "list_provider_bindings_for_material"):
+                try:
+                    bindings = await self.repo.list_provider_bindings_for_material(mid)
+                except Exception:
+                    bindings = []
+                    provider_cleanup_ok = False
+                    last_err = f"list_provider_bindings_failed:{mid}"
+                    log_warning(logger, "material_gc_list_bindings_failed", material_id=mid, exc_info=True)
+                for binding in bindings:
+                    conn_id = str(binding.get("connection_id") or "")
+                    has_remote_handle = bool(
+                        binding.get("external_file_id")
+                        or binding.get("provider_file_id")
+                        or str(binding.get("external_uri") or binding.get("file_uri") or "").startswith("ms://")
+                        or "generativelanguage.googleapis.com" in str(binding.get("external_uri") or binding.get("file_uri") or "")
+                    )
+                    adapter = (
+                        self.provider_files.maybe_get(conn_id)
+                        if (self.provider_files is not None and conn_id)
+                        else None
+                    )
+                    if has_remote_handle and (adapter is None or not hasattr(adapter, "delete")):
+                        provider_cleanup_ok = False
+                        last_err = f"provider_file_adapter_missing:{conn_id or 'unknown'}"
+                        log_warning(
+                            logger,
+                            "material_gc_provider_adapter_missing",
+                            material_id=mid,
+                            connection_id=conn_id,
+                            binding_id=binding.get("id"),
+                        )
+                        continue
+                    remote_deleted = True
+                    if adapter is not None and hasattr(adapter, "delete"):
+                        try:
+                            await adapter.delete(binding)
+                        except Exception as exc:
+                            body = str(getattr(exc, "body", "") or exc).lower()
+                            status_code = getattr(exc, "status_code", None)
+                            if status_code not in {404, 410} and "not found" not in body:
+                                remote_deleted = False
+                                provider_cleanup_ok = False
+                                last_err = f"provider_delete:{conn_id}:{type(exc).__name__}"
+                                log_warning(
+                                    logger,
+                                    "material_gc_provider_delete_failed",
+                                    material_id=mid,
+                                    connection_id=conn_id,
+                                    binding_id=binding.get("id"),
+                                    exception_type=type(exc).__name__,
+                                )
+                    bid = binding.get("id")
+                    if remote_deleted and bid and hasattr(self.repo, "delete_provider_binding_if_unpinned"):
+                        try:
+                            if await self.repo.delete_provider_binding_if_unpinned(str(bid)):
+                                deleted_provider_bindings += 1
+                        except Exception:
+                            log_warning(
+                                logger,
+                                "material_gc_binding_row_delete_failed",
+                                material_id=mid,
+                                binding_id=bid,
+                                exc_info=True,
+                            )
+
+            if not provider_cleanup_ok:
+                failed_count += 1
+                stuck = await self.repo.record_material_gc_failure_v1(
+                    material_id=mid,
+                    worker_id=claim_owner,
+                    error=last_err or "provider_cleanup_incomplete",
+                    max_attempts=max_attempts,
+                    backoff_seconds=backoff_seconds,
+                )
+                if stuck:
+                    stuck_count += 1
+                    log_warning(
+                        logger,
+                        "material_gc_stuck",
+                        material_id=mid,
+                        attempts=int(mat.get("gc_attempts") or 0) + 1,
+                        error_message=(last_err or "provider_cleanup_incomplete")[:256],
+                    )
+                continue
+
+            if await self.repo.finalize_deleted_material_v1(mid):
                 deleted_materials += 1
+                # After material object FKs are unlinked, drop unreferenced relay_objects metadata rows (best-effort).
+                for oid in unreferenced_oids:
+                    try:
+                        await self.repo.delete_object(oid)
+                    except Exception:
+                        log_warning(
+                            logger,
+                            "material_gc_object_metadata_retained",
+                            material_id=mid,
+                            object_id=oid,
+                        )
+            else:
+                failed_count += 1
+                stuck = await self.repo.record_material_gc_failure_v1(
+                    material_id=mid,
+                    worker_id=claim_owner,
+                    error="finalize_deleted_material_rejected",
+                    max_attempts=max_attempts,
+                    backoff_seconds=backoff_seconds,
+                )
+                if stuck:
+                    stuck_count += 1
+                    log_warning(
+                        logger,
+                        "material_gc_stuck",
+                        material_id=mid,
+                        attempts=int(mat.get("gc_attempts") or 0) + 1,
+                        error_message="finalize_deleted_material_rejected",
+                    )
 
         purged_tasks = await self.repo.reap_expired_material_tasks_v1(batch_limit=max(limit, 500))
         summary = {
+            "mode": "enforce",
             "marked_retiring_count": len(marked),
             "deleted_material_count": deleted_materials,
             "deleted_object_count": deleted_objects,
+            "deleted_provider_binding_count": deleted_provider_bindings,
             "purged_task_count": purged_tasks,
+            "failed_count": failed_count,
+            "stuck_count": stuck_count,
         }
-        if any(v > 0 for v in summary.values()):
+        if any(v > 0 for k, v in summary.items() if k != "mode"):
             log_info(logger, "material_artifacts_reaped", **summary)
         return summary
 

@@ -456,6 +456,19 @@ class MaterialIngress:
                 "material_batch_id": material_batch_id,
                 "cache_inline_fallback_limit_bytes": gemini_transport.threshold_bytes,
             }
+        from app.materials.status import material_expires_at_iso
+
+        created_at_dt = utcnow()
+        source_expires_at = (
+            material_expires_at_iso(
+                self.settings,
+                material_kind="source_document",
+                purpose=purpose,
+                now=created_at_dt,
+            )
+            if is_structured_source
+            else None
+        )
         try:
             row = await self.repo.create_material(
                 {
@@ -486,7 +499,8 @@ class MaterialIngress:
                     "parse_execution": (parse_execution if normalized_parse_mode == "structured_ir" else "none"),
                     "parse_status": "queued" if normalized_parse_mode == "structured_ir" else "none",
                     "metadata": material_metadata,
-                    "created_at": utcnow().isoformat(),
+                    "created_at": created_at_dt.isoformat(),
+                    **({"expires_at": source_expires_at} if source_expires_at else {}),
                 }
             )
         except Exception as exc:

@@ -304,6 +304,25 @@ class MaterialMaterializeRequest(BaseModel):
     execution_mode: ParseExecution = "auto"
     recipe: dict[str, Any]
 
+    @model_validator(mode="before")
+    @classmethod
+    def _accept_flat_or_nested_recipe(cls, value: Any) -> Any:
+        if not isinstance(value, dict):
+            return value
+        has_nested = "recipe" in value and value.get("recipe") is not None
+        flat_keys = ("entries", "sources")
+        has_flat = any(k in value and value.get(k) is not None for k in flat_keys)
+        if has_nested and has_flat:
+            raise ValueError("Provide either nested 'recipe' or flat top-level 'entries'/'sources', not both")
+        if has_nested:
+            return value
+        if not has_flat:
+            return value
+        envelope_keys = {"tenant_id", "conversation_hash", "execution_mode"}
+        envelope = {k: value[k] for k in envelope_keys if k in value}
+        flat_recipe = {k: v for k, v in value.items() if k not in envelope_keys}
+        return {**envelope, "recipe": flat_recipe}
+
 
 class MaterialScanRule(BaseModel):
     rule_id: str = Field(min_length=1, max_length=120)

@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 import asyncio
 import base64
 import hashlib
+import json
 import logging
 from typing import Any
 
@@ -58,6 +59,11 @@ class MaterialBinder:
         transport_policy: dict[str, Any] | None = None,
         context_policy: str | None = None,
         effective_wire_protocol: str | None = None,
+        explicit_cache_material_mode: str | None = None,
+        requested_cache_mode: str | None = None,
+        composite_text_bytes: int = 0,
+        history_estimated_bytes: int = 0,
+        cache_budget_bytes: int | None = None,
     ) -> list[dict[str, Any]]:
         # Once a Request has frozen bindings, retries reuse those exact provider
         # identities instead of silently switching generations. The frozen
@@ -160,12 +166,19 @@ class MaterialBinder:
                 io_cache.materials_by_id.update(materials_map)
                 io_cache.fallbacks_by_id.update(fallbacks_map)
 
+        from app.materials.status import UNUSABLE_TERMINAL_OR_RETIRING, is_material_retiring
+
         materials: list[dict[str, Any]] = []
         for material_id in material_ids:
             material = materials_map.get(str(material_id))
             if not material:
                 raise ProviderRequestError("MATERIAL_NOT_FOUND", f"Material not found: {material_id}")
-            if material.get("status") in {"failed", "deleted", "reupload_required"}:
+            if is_material_retiring(material):
+                raise ProviderRequestError(
+                    "MATERIAL_RETIRING",
+                    f"Material is retiring and cannot be used: {material_id}",
+                )
+            if material.get("status") in UNUSABLE_TERMINAL_OR_RETIRING:
                 raise ProviderRequestError(
                     "MATERIAL_REUPLOAD_REQUIRED",
                     f"Material is not usable and must be uploaded again: {material_id}",
@@ -174,6 +187,12 @@ class MaterialBinder:
 
         gemini_decision: GeminiTransportDecision | None = None
         gemini_inline_cache_ids: set[str] = set()
+        comp_text_bytes = max(0, int(composite_text_bytes or 0))
+        all_material_sizes: list[int] = []
+        for _mat in materials:
+            _rs = _mat.get("actual_size") if _mat.get("actual_size") is not None else _mat.get("size_bytes")
+            all_material_sizes.append(max(0, int(_rs or 0)))
+        kimi_explicit_total_bytes = sum(all_material_sizes) + comp_text_bytes
         if adapter is not None and str(getattr(adapter, "provider", "") or "").lower() == "gemini":
             sizes: list[int] = []
             for material in materials:
@@ -187,17 +206,45 @@ class MaterialBinder:
                     )
                 sizes.append(int(raw_size))
             configured_transport = (transport_policy or {}).get("supported_material_transports")
+            explicit_total_bytes = sum(sizes) + comp_text_bytes
+            effective_cache_budget = int(
+                cache_budget_bytes
+                or getattr(self.fallback.settings, "relay_inline_cache_budget_bytes", 60 * 1024 * 1024)
+                or 60 * 1024 * 1024
+            )
+            def _gemini_inline_mime_ok(m: dict[str, Any]) -> bool:
+                mm = str(m.get("content_type") or "").split(";", 1)[0].strip().lower()
+                return mm.startswith(("image/", "text/")) or mm in {"application/json", "application/xml", "application/pdf"}
+
+            inline_native_prefix_eligible = (
+                effective_proto in {"gemini_native", "gemini_interactions"}
+                and str(explicit_cache_material_mode or "").strip().lower() == "inline_bytes_only"
+                and str(requested_cache_mode or "auto").strip().lower() != "off"
+                and str(context_policy or "conversation").strip().lower() == "conversation"
+                and bool(materials)
+                and (not configured_transport or "inline_data" in configured_transport)
+                and all(fallbacks_map.get(str(m.get("id") or "")) for m in materials)
+                and all(_gemini_inline_mime_ok(m) for m in materials)
+                and (max(0, int(history_estimated_bytes or 0)) + explicit_total_bytes) <= effective_cache_budget
+            )
             if (
                 is_explicit_turn
                 and effective_proto == "gemini_native"
                 and materials
-                and sum(sizes) <= aux_inline_max
+                and explicit_total_bytes <= aux_inline_max
             ):
                 gemini_decision = GeminiTransportDecision(
                     mode="inline_cache_no_files",
-                    total_bytes=sum(sizes),
+                    total_bytes=explicit_total_bytes,
                     threshold_bytes=aux_inline_max,
                     source="explicit_auxiliary_inline_direct",
+                )
+            elif inline_native_prefix_eligible:
+                gemini_decision = GeminiTransportDecision(
+                    mode="inline_cache_no_files",
+                    total_bytes=explicit_total_bytes,
+                    threshold_bytes=effective_cache_budget,
+                    source="inline_bytes_only_native_prefix",
                 )
             else:
                 gemini_decision = decide_gemini_request_transport(
@@ -400,7 +447,7 @@ class MaterialBinder:
 
             if (
                 gemini_decision is not None
-                and gemini_decision.source == "explicit_auxiliary_inline_direct"
+                and gemini_decision.source in {"explicit_auxiliary_inline_direct", "inline_bytes_only_native_prefix"}
             ):
                 fallback = fallbacks_map.get(material_id)
                 if fallback:
@@ -427,7 +474,11 @@ class MaterialBinder:
                             "filename": material.get("filename"),
                             "inline_data": base64.b64encode(data).decode("ascii"),
                             "metadata": {
-                                "transport": "explicit_auxiliary_inline",
+                                "transport": (
+                                    "explicit_auxiliary_inline"
+                                    if gemini_decision.source == "explicit_auxiliary_inline_direct"
+                                    else "inline_bytes_only_native_prefix"
+                                ),
                                 "files_api_skipped": True,
                                 "size_bytes": len(data),
                                 "object_id": fallback.get("object_id"),
@@ -464,6 +515,37 @@ class MaterialBinder:
                                 "binding_kind": "kimi_inline_text",
                                 "representation": "kimi_inline_text",
                                 "purpose": "inline-text",
+                                "connection_id": connection_id,
+                                "account_scope_hash": expected_scope,
+                                "provider": "kimi",
+                                "content_sha256": material.get("sha256"),
+                                "content_type": material.get("content_type"),
+                                "filename": material.get("filename"),
+                                "object_id": fallback.get("object_id"),
+                                "metadata": {
+                                    "transport": "explicit_auxiliary_inline",
+                                    "files_api_skipped": True,
+                                    "size_bytes": raw_size,
+                                    "object_id": fallback.get("object_id"),
+                                },
+                            }
+                        )
+                        continue
+                if mime.startswith("image/") and 0 <= kimi_explicit_total_bytes <= aux_inline_max:
+                    fallback = fallbacks_map.get(material_id)
+                    if fallback:
+                        expected_scope = (
+                            adapter.account_scope_hash
+                            if adapter is not None
+                            else (account_scope_id or "relay-fallback")
+                        )
+                        snapshots.append(
+                            {
+                                "material_id": material_id,
+                                "binding_generation": max(1, int(material.get("binding_generation") or 1)),
+                                "binding_kind": "kimi_inline_image",
+                                "representation": "kimi_inline_image",
+                                "purpose": "inline-image",
                                 "connection_id": connection_id,
                                 "account_scope_hash": expected_scope,
                                 "provider": "kimi",
@@ -727,7 +809,11 @@ class MaterialBinder:
             if not fallback:
                 missing_inline_ids.append(material_id)
                 continue
-            if row.get("status") in {"failed", "deleted", "reupload_required"}:
+            from app.materials.status import UNUSABLE_TERMINAL_OR_RETIRING, is_material_retiring
+
+            if is_material_retiring(row):
+                raise ProviderRequestError("MATERIAL_RETIRING", f"Material is retiring: {material_id}")
+            if row.get("status") in UNUSABLE_TERMINAL_OR_RETIRING:
                 raise ProviderRequestError("MATERIAL_NOT_FOUND", f"Material not usable: {material_id}")
             if enable_projection_reuse:
                 encoded, actual_sha, data_size, outcome = await reusable_inline_data(
@@ -1844,6 +1930,17 @@ class MaterialBinder:
             transport_policy=(state.session.get("metadata") or {}).get("_relay_material_transport"),
             context_policy=state.snapshot.get("context_policy", state.session.get("context_policy", "conversation")),
             effective_wire_protocol=state.snapshot.get("effective_wire_protocol") or state.snapshot.get("protocol"),
+            explicit_cache_material_mode=(state.snapshot.get("cache_contract") or {}).get("explicit_cache_material_mode"),
+            requested_cache_mode=state.snapshot.get("requested_cache_mode"),
+            composite_text_bytes=(
+                int((getattr(state, "composite_expansion", None) or {}).get("composite_text_bytes") or 0)
+            ),
+            history_estimated_bytes=(
+                len(json.dumps(state.history, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+                if state.native_gemini and state.history
+                else 0
+            ),
+            cache_budget_bytes=(state.upgrade.get("material_budget") if state.wire.get("normalize") else None),
         )
         if getattr(state, "composite_expansion", None) is not None:
             from app.runtime.composite_expander import build_sealed_ordered_parts

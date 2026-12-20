@@ -218,6 +218,36 @@ class SessionManager:
         if str(row['id']) != str(session_id):
             log_info(logger,'session_idempotent_reuse',session_id=row['id'],connection_id=row['connection_id'])
             return row
+        if body.material_ids and hasattr(repo, "extend_material_leases_v1"):
+            from datetime import datetime, timedelta, timezone
+            from app.materials.status import material_retention_seconds
+
+            try:
+                now_dt = datetime.now(timezone.utc)
+                base_secs = max(
+                    material_retention_seconds(settings, material_kind="source_document", purpose="source_document"),
+                    material_retention_seconds(settings, material_kind="multimodal_sequence"),
+                )
+                target_dt = now_dt + timedelta(seconds=max(0, base_secs))
+                sess_exp = row.get("expires_at")
+                if sess_exp:
+                    try:
+                        parsed_exp = datetime.fromisoformat(str(sess_exp).replace("Z", "+00:00"))
+                        if parsed_exp.tzinfo is None:
+                            parsed_exp = parsed_exp.replace(tzinfo=timezone.utc)
+                        grace_dt = parsed_exp + timedelta(seconds=int(getattr(settings, "session_expiry_safety_seconds", 900) or 900))
+                        if grace_dt > target_dt:
+                            target_dt = grace_dt
+                    except ValueError:
+                        pass
+                await repo.extend_material_leases_v1(
+                    tenant_id=body.tenant_id,
+                    conversation_hash=body.conversation_hash,
+                    material_ids=[str(mid) for mid in body.material_ids],
+                    until_iso=target_dt.isoformat(),
+                )
+            except Exception:
+                log_warning(logger, "material_lease_extend_failed", session_id=str(row.get("id")), exc_info=True)
         log_info(
             logger,
             "session_route_frozen",

@@ -395,7 +395,13 @@ def build_gemini_physical_cache_plan(
     if not model:
         raise ProviderRequestError("MODEL_REQUIRED", "Gemini physical projection requires a frozen model")
 
-    if snapshot.get("placement_contract_version") is not None and (snapshot.get("material_placement_plan") or {}).get("deduplicate_auto", True):
+    if snapshot.get("placement_contract_version") is not None and (
+        (snapshot.get("material_placement_plan") or {}).get("deduplicate_auto", True)
+        or (
+            snapshot.get("placement_contract_version") == "material-placement/3"
+            and sealed_ordered_parts is not None
+        )
+    ):
         from app.protocol_adapters.wire_projection.gemini_native_prefix import build_native_prefix_plan
         return build_native_prefix_plan(snapshot=snapshot, session=session, history=history,
             material_ids=material_ids, material_bindings=material_bindings, context_plan=context_plan,

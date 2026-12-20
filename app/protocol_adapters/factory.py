@@ -112,3 +112,100 @@ def register_protocol_adapters(*, settings, control_plane, providers, materials,
                 cache_resources.register(cid, ScopedAdapter(GeminiStatefulCacheAdapter(runtime.settings, connection=runtime, sdk=sdk), runtime))
     providers.connection_assembly = assembly
     return assembly
+
+
+def _load_effective_planes(*, settings, control_plane, retained_control_planes=None):
+    from app.control_plane.definitions import ModelControlPlane
+
+    planes = (
+        [ModelControlPlane._builtin(settings), *(retained_control_planes or [])]
+        if retained_control_planes is not None
+        else []
+    )
+    retained_releases = json.loads(getattr(settings, "retained_control_plane_files", "[]"))
+    pointer = getattr(settings, "model_control_plane_release_pointer", None)
+    if pointer:
+        from pathlib import Path
+
+        retained_releases += json.loads(Path(pointer).read_text()).get("retained", [])
+    retained_releases = list({item["sha256"]: item for item in retained_releases}.values())
+    for release in retained_releases:
+        copy = settings.model_copy(
+            update={
+                "model_control_plane_json": None,
+                "model_control_plane_release_pointer": None,
+                "model_control_plane_file": release["path"],
+                "model_control_plane_file_sha256": release["sha256"],
+            }
+        )
+        planes.append(ModelControlPlane.from_settings(copy))
+    planes.append(control_plane)
+    return planes
+
+
+def build_provider_file_registry_for_gc(*, settings, control_plane, repo, storage, retained_control_planes=None):
+    """Build a minimal ``ProviderFileRegistry`` for remote GC ``delete()`` on ``WORKER_ROLE=material``.
+
+    Intentionally avoids instantiating inference adapters, ``ProviderRegistry``, or
+    ``CacheResourceRegistry`` so the material worker preserves strict fault-domain isolation.
+    """
+    from app.materials.provider_files import ProviderFileRegistry
+
+    file_adapters = ProviderFileRegistry()
+    assembly = ConnectionAssembly()
+    active_metadata = {key: spec.metadata for key, spec in control_plane.connections.items()}
+    planes = _load_effective_planes(
+        settings=settings,
+        control_plane=control_plane,
+        retained_control_planes=retained_control_planes,
+    )
+    seen: dict[tuple[str, str], ConnectionRuntime] = {}
+    registered: set[str] = set()
+    for plane in planes:
+        for cid, spec in sorted(plane.connections.items()):
+            if cid in registered or not settings.connection_is_enabled(cid):
+                continue
+            if spec.protocol not in {"gemini_native", "gemini_interactions", "moonshot_chat"}:
+                continue
+            supplies = [item for item in plane.offerings.values() if item.connection_id == cid and item.enabled]
+            contracts = [plane.contract(s.capability_contract_id) for s in supplies]
+            need_files = any(s.requires_file_adapter for s in supplies) or any(
+                "provider_files_api" in c.metadata.get("material_transport", {}).get("supported_material_transports", [])
+                for c in contracts
+            )
+            if not need_files:
+                continue
+            secret = resolve_credential(spec, settings)
+            if not secret or not (spec.rest_base_url or spec.base_url):
+                continue
+            profile = next(
+                (
+                    plane.protocol_profile(s.protocol_profile_id).canonical()
+                    for s in supplies
+                    if plane.protocol_profile(s.protocol_profile_id) is not None
+                ),
+                {},
+            )
+            runtime_key = (cid, spec.identity_hash)
+            runtime = seen.get(runtime_key)
+            if runtime is None:
+                runtime = ConnectionRuntime(
+                    spec,
+                    settings,
+                    secret,
+                    profile,
+                    active_metadata=active_metadata.get(cid, {}),
+                )
+                seen[runtime_key] = runtime
+                assembly.connections.append(runtime)
+            if spec.protocol in {"gemini_native", "gemini_interactions"}:
+                sdk = GeminiGenAIClient(runtime.settings, connection=runtime)
+                assembly.clients.append(sdk)
+                resource = GeminiFileAdapter(runtime.settings, connection=runtime, sdk=sdk)
+                if not spec.credential_ref and spec.protocol == "gemini_native":
+                    resource.adapter_version = "gemini-aihubmix-files/2"
+            else:
+                resource = KimiOfficialFileAdapter(runtime.settings, repo, storage, connection=runtime)
+            file_adapters.register(cid, ScopedAdapter(resource, runtime))
+            registered.add(cid)
+    return file_adapters, assembly

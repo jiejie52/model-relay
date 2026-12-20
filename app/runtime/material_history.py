@@ -88,7 +88,7 @@ async def _prefetch_checked_binding_inputs(repo, snapshots, state):
 
     binding_groups = {}
     for snap in matching:
-        if snap.get("representation") == "gemini_inline_data" or not snap.get("material_id"):
+        if snap.get("representation") in {"gemini_inline_data", "kimi_inline_text", "kimi_inline_image"} or not snap.get("material_id"):
             continue
         group_key = (snap.get("purpose"), snap.get("representation"))
         binding_groups.setdefault(group_key, []).append(str(snap["material_id"]))
@@ -175,15 +175,22 @@ async def checked_binding(
             conversation_hash=state.request_row["conversation_hash"],
         )
     )
+    from app.materials.status import UNUSABLE_TERMINAL_OR_RETIRING, is_material_retiring
+
     if (not material or material.get("sha256") != snapshot.get("content_sha256")
-            or material.get("status") in {"failed", "deleted", "reupload_required"}):
+            or material.get("status") in UNUSABLE_TERMINAL_OR_RETIRING):
+        retiring = is_material_retiring(material)
         _log_binding_validation_failure(
-            state, snapshot, None, "CANONICAL_MATERIAL_INVALID", historical=historical,
+            state, snapshot, None,
+            "MATERIAL_RETIRING" if retiring else "CANONICAL_MATERIAL_INVALID",
+            historical=historical,
             stage="runtime_canonical_material_validation",
         )
+        if retiring and not historical:
+            raise ProviderRequestError("MATERIAL_RETIRING", "Canonical material is retiring and cannot be used")
         raise ProviderRequestError(code, "Canonical material is unavailable or changed")
 
-    if snapshot.get("representation") == "gemini_inline_data":
+    if snapshot.get("representation") in {"gemini_inline_data", "kimi_inline_text", "kimi_inline_image"}:
         return {**snapshot, "provider_binding_id": None}
 
     bind_key = (mid, snapshot.get("purpose"), snapshot.get("representation"))

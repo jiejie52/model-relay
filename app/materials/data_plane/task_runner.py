@@ -356,7 +356,7 @@ class MaterialTaskRunner:
             "max_uncompressed_bytes": effective_uncompressed,
             "chart_dpi": effective_chart_dpi,
             "preview_max_chars": effective_preview_chars,
-            "pdf_extractor": str(getattr(self.settings, "material_pdf_extractor", "pypdf") or "pypdf"),
+            "pdf_extractor": str(getattr(self.settings, "material_pdf_extractor", "auto") or "auto"),
             "max_pdf_pages": int(getattr(self.settings, "material_pdf_max_pages", 2000) or 2000),
         }
         parsed = await self.cpu_pool.run(
@@ -368,20 +368,31 @@ class MaterialTaskRunner:
             options=parse_options,
         )
 
+        from app.materials.status import material_expires_at_iso
+
         backend = self.storage.get(self.settings.default_storage_id)
         now_dt = utcnow()
         now_iso = now_dt.isoformat()
-        retention_secs = int(getattr(self.settings, "material_default_retention_seconds", 0) or 0)
-        expires_at_iso = (now_dt + timedelta(seconds=retention_secs)).isoformat() if retention_secs > 0 else None
+        expires_at_iso = material_expires_at_iso(
+            self.settings,
+            material_kind="derived_visual",
+            purpose="archive",
+            now=now_dt,
+        )
 
         # 1. Host derived visual assets deterministically and idempotently (upsert=True).
+        visual_entries = parsed.manifest.get("visual_assets")
+        if visual_entries is None:
+            visual_entries = parsed.manifest.get("visuals_index") or []
         visual_index_by_asset = {
             str(entry.get("asset_id")): entry
-            for entry in parsed.manifest.get("visuals_index") or []
+            for entry in visual_entries
             if entry.get("asset_id")
         }
         lineage_rows: list[dict[str, Any]] = []
         hosted_visuals: list[dict[str, Any]] = []
+        child_id_by_asset: dict[str, str] = {}
+        child_mime_by_asset: dict[str, str] = {}
 
         for idx, vis in enumerate(parsed.derived_visuals):
             vis_obj_id = scoped_object_id(
@@ -473,8 +484,12 @@ class MaterialTaskRunner:
                 }
             )
             if vis.asset_id in visual_index_by_asset:
+                visual_index_by_asset[vis.asset_id]["child_material_id"] = vis_material_id
                 visual_index_by_asset[vis.asset_id]["material_id"] = vis_material_id
                 visual_index_by_asset[vis.asset_id]["object_id"] = vis_obj_id
+                visual_index_by_asset[vis.asset_id]["status"] = "ready"
+            child_id_by_asset[vis.asset_id] = vis_material_id
+            child_mime_by_asset[vis.asset_id] = vis.content_type
             lineage_rows.append(
                 {
                     "tenant_id": tenant_id,
@@ -502,7 +517,39 @@ class MaterialTaskRunner:
         if lineage_rows:
             await self.repo.upsert_material_lineage(lineage_rows)
 
-        # 2. Persist single-copy IR NDJSON, IR structure JSON, and lightweight manifest JSON.
+        # 2. Backfill child_material_id and char_offset_start/end into IR lines & object_index,
+        #    then persist artifacts under deterministic INPUT-scoped keys (zero orphans on re-parse).
+        obj_index_entries = parsed.manifest.get("object_index")
+        if obj_index_entries is None:
+            obj_index_entries = parsed.manifest.get("units_index") or []
+        obj_index_by_uid = {
+            str(entry.get("unit_id")): entry
+            for entry in obj_index_entries
+            if isinstance(entry, dict) and entry.get("unit_id")
+        }
+        running_char_offset = 0
+        for seq_idx, unit in enumerate(parsed.ir_sequence_lines, 1):
+            txt = str(unit.get("text") or "")
+            u_start = running_char_offset
+            u_end = u_start + len(txt)
+            running_char_offset = u_end + 1
+            vis_meta = unit.get("visual") if isinstance(unit.get("visual"), dict) else None
+            aid = str((vis_meta or {}).get("asset_id") or "")
+            cid = child_id_by_asset.get(aid) if aid else None
+            unit["seq"] = seq_idx
+            unit["char_offset_start"] = u_start
+            unit["char_offset_end"] = u_end
+            unit["child_material_id"] = cid
+            idx_entry = obj_index_by_uid.get(str(unit.get("unit_id") or ""))
+            if idx_entry is not None:
+                idx_entry["ordinal"] = seq_idx
+                idx_entry["child_material_id"] = cid
+                if aid and aid in child_mime_by_asset:
+                    idx_entry["mime_type"] = child_mime_by_asset[aid]
+
+        source_sha256 = str(mat.get("sha256") or obj.get("sha256") or "")
+        deterministic_input_key = f"{source_sha256}:{parsed.parser_version}"
+
         ir_seq_bytes = (
             "\n".join(json.dumps(u, ensure_ascii=False, separators=(",", ":")) for u in parsed.ir_sequence_lines) + "\n"
         ).encode("utf-8")
@@ -512,7 +559,8 @@ class MaterialTaskRunner:
             tenant_id=tenant_id,
             conversation_hash=conversation_hash,
             owner_scope_id=source_material_id,
-            content_sha256=ir_seq_sha,
+            content_sha256=deterministic_input_key,
+            variant="ir-sequence",
         )
         ir_seq_loc = await backend.put_bytes(
             material_ir_sequence_key(self.settings, tenant_id, conversation_hash, ir_seq_obj_id),
@@ -541,7 +589,8 @@ class MaterialTaskRunner:
             tenant_id=tenant_id,
             conversation_hash=conversation_hash,
             owner_scope_id=source_material_id,
-            content_sha256=ir_struct_sha,
+            content_sha256=deterministic_input_key,
+            variant="ir-structure",
         )
         ir_struct_loc = await backend.put_bytes(
             material_ir_structure_key(self.settings, tenant_id, conversation_hash, ir_struct_obj_id),
@@ -569,6 +618,21 @@ class MaterialTaskRunner:
             "ir_sequence_object_id": ir_seq_obj_id,
             "ir_structure_object_id": ir_struct_obj_id,
         }
+        # Redline guard: manifest.json must never carry full body or table cell payloads.
+        for forbidden_key in ("body", "text", "blocks", "multimodal_sequence", "text_projection"):
+            if forbidden_key in manifest_payload:
+                raise ParseValidationError(
+                    "MANIFEST_BODY_LEAK_FORBIDDEN",
+                    f"manifest.json must not contain body field {forbidden_key!r}",
+                    status_code=500,
+                )
+        for tbl_meta in manifest_payload.get("tables_index") or ():
+            if isinstance(tbl_meta, dict) and ("cells" in tbl_meta or "text" in tbl_meta):
+                raise ParseValidationError(
+                    "MANIFEST_BODY_LEAK_FORBIDDEN",
+                    "manifest.json tables_index must not contain cell body payloads",
+                    status_code=500,
+                )
         manifest_bytes = json.dumps(manifest_payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         manifest_sha = hashlib.sha256(manifest_bytes).hexdigest()
         manifest_obj_id = scoped_object_id(
@@ -576,7 +640,8 @@ class MaterialTaskRunner:
             tenant_id=tenant_id,
             conversation_hash=conversation_hash,
             owner_scope_id=source_material_id,
-            content_sha256=manifest_sha,
+            content_sha256=deterministic_input_key,
+            variant="manifest",
         )
         manifest_loc = await backend.put_bytes(
             material_manifest_key(self.settings, tenant_id, conversation_hash, manifest_obj_id),
@@ -606,7 +671,7 @@ class MaterialTaskRunner:
             "manifest_object_id": manifest_obj_id,
             "ir_sequence_object_id": ir_seq_obj_id,
             "ir_structure_object_id": ir_struct_obj_id,
-            "stats": parsed.manifest.get("stats") or {},
+            "counts": parsed.manifest.get("counts") or parsed.manifest.get("stats") or {},
             "derived_visual_count": len(hosted_visuals),
             "derived_visuals": hosted_visuals,
             "declared_modalities": declared_modalities,

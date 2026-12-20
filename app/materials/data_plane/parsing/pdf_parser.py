@@ -5,6 +5,7 @@ import io
 import re
 from typing import Any
 
+from app.materials.data_plane.naming import format_source_ref
 from app.materials.data_plane.parsing.base import DerivedVisualPayload, ParsedDocumentResult
 from app.materials.data_plane.parsing.chart_renderer import bytes_sha256, image_dimensions_or_normalize
 from app.materials.data_plane.parsing.integrity import (
@@ -13,7 +14,7 @@ from app.materials.data_plane.parsing.integrity import (
     compute_ir_integrity,
 )
 
-PARSER_VERSION = "pdf-ir/1.2"
+PARSER_VERSION = "pdf-ir/1.3"
 _PARA_SPLIT_RE = re.compile(r"\n{2,}")
 _DEFAULT_MAX_PDF_PAGES = 2000
 
@@ -108,13 +109,14 @@ def _parse_pdf_with_pymupdf(
                 bid = f"B{block_counter:05d}"
                 uid = f"U{len(units) + 1:05d}"
                 tagged = f"[{fname}#{bid} page:{page_num}]\n(empty text layer)"
+                sref = format_source_ref(fname, bid)
                 units.append(
                     {
                         "unit_id": uid,
                         "unit_index": len(units),
                         "kind": "paragraph",
                         "scope": "body",
-                        "source_ref": bid,
+                        "source_ref": sref,
                         "locator": {"page_hint": page_num},
                         "section_id": sec_id,
                         "section_path": [f"Page {page_num}"],
@@ -125,7 +127,7 @@ def _parse_pdf_with_pymupdf(
                 )
                 section_unit_map.setdefault(sec_id, []).append(uid)
                 units_index.append(
-                    {"unit_id": uid, "unit_index": units[-1]["unit_index"], "kind": "paragraph", "scope": "body", "source_ref": bid, "section_id": sec_id, "char_count": len(tagged)}
+                    {"unit_id": uid, "unit_index": units[-1]["unit_index"], "kind": "paragraph", "scope": "body", "source_ref": sref, "section_id": sec_id, "char_count": len(tagged)}
                 )
             else:
                 for para in [p.strip() for p in _PARA_SPLIT_RE.split(page_text) if p.strip()] or [page_text]:
@@ -135,13 +137,14 @@ def _parse_pdf_with_pymupdf(
                     idx = len(units)
                     uid = f"U{idx + 1:05d}"
                     tagged = f"[{fname}#{bid} page:{page_num}]\n{para}"
+                    sref = format_source_ref(fname, bid)
                     units.append(
                         {
                             "unit_id": uid,
                             "unit_index": idx,
                             "kind": "paragraph",
                             "scope": "body",
-                            "source_ref": bid,
+                            "source_ref": sref,
                             "locator": {"page_hint": page_num},
                             "section_id": sec_id,
                             "section_path": [f"Page {page_num}"],
@@ -152,7 +155,7 @@ def _parse_pdf_with_pymupdf(
                     )
                     section_unit_map.setdefault(sec_id, []).append(uid)
                     units_index.append(
-                        {"unit_id": uid, "unit_index": idx, "kind": "paragraph", "scope": "body", "source_ref": bid, "section_id": sec_id, "char_count": len(tagged)}
+                        {"unit_id": uid, "unit_index": idx, "kind": "paragraph", "scope": "body", "source_ref": sref, "section_id": sec_id, "char_count": len(tagged)}
                     )
 
             # Extract structured tables when supported by the installed PyMuPDF version.
@@ -170,13 +173,14 @@ def _parse_pdf_with_pymupdf(
                         uid = f"U{idx + 1:05d}"
                         md = _table_rows_to_markdown(norm_rows)
                         txt = f"[{fname}#{tid} page:{page_num}]\n结构：{len(norm_rows)} 行 × {max(len(r) for r in norm_rows)} 列\n{md}"
+                        tref = format_source_ref(fname, tid)
                         units.append(
                             {
                                 "unit_id": uid,
                                 "unit_index": idx,
                                 "kind": "table",
                                 "scope": "body",
-                                "source_ref": tid,
+                                "source_ref": tref,
                                 "locator": {"page_hint": page_num},
                                 "section_id": sec_id,
                                 "section_path": [f"Page {page_num}"],
@@ -187,10 +191,10 @@ def _parse_pdf_with_pymupdf(
                         )
                         section_unit_map.setdefault(sec_id, []).append(uid)
                         units_index.append(
-                            {"unit_id": uid, "unit_index": idx, "kind": "table", "scope": "body", "source_ref": tid, "section_id": sec_id, "char_count": len(txt)}
+                            {"unit_id": uid, "unit_index": idx, "kind": "table", "scope": "body", "source_ref": tref, "section_id": sec_id, "char_count": len(txt)}
                         )
                         tables_index.append(
-                            {"table_id": tid, "unit_id": uid, "page_hint": page_num, "rows": len(norm_rows), "cols": max(len(r) for r in norm_rows)}
+                            {"table_id": tid, "unit_id": uid, "source_ref": tref, "page_hint": page_num, "rows": len(norm_rows), "cols": max(len(r) for r in norm_rows)}
                         )
                 except Exception as exc:
                     warnings.append({"code": "PDF_TABLE_EXTRACT_FAILED", "page": page_num, "message": str(exc)[:200]})
@@ -224,7 +228,7 @@ def _parse_pdf_with_pymupdf(
                         continue
                     asset_counter += 1
                     aid = f"IMG{asset_counter:04d}"
-                    sref = f"{aid}@{page_anchor_bid}"
+                    sref = format_source_ref(fname, f"{aid}@{page_anchor_bid}")
                     sha = bytes_sha256(norm_bytes)
                     derived_visuals.append(
                         DerivedVisualPayload(
@@ -304,7 +308,7 @@ def _parse_pdf_with_pymupdf(
         total_chars = sum(int(u.get("char_count") or 0) for u in units)
         manifest = {
             "schema_version": "relay-material-manifest/1",
-            "parser_version": "pdf-ir/pymupdf-1.2",
+            "parser_version": "pdf-ir/pymupdf-1.3",
             "document_id": document_id,
             "source_material_id": source_material_id,
             "filename": fname,
@@ -314,7 +318,7 @@ def _parse_pdf_with_pymupdf(
             "estimated_tokens": max(1, total_chars // 2),
             "head_preview": head_preview,
             "tail_preview": tail_preview,
-            "stats": {
+            "counts": {
                 "page_count": len(doc),
                 "unit_count": len(units),
                 "total_chars": total_chars,
@@ -325,8 +329,8 @@ def _parse_pdf_with_pymupdf(
             "integrity": integrity,
             "outline": outline,
             "tables_index": tables_index,
-            "visuals_index": visuals_index,
-            "units_index": units_index,
+            "visual_assets": visuals_index,
+            "object_index": units_index,
             "warnings": warnings,
         }
         ir_structure = {
@@ -335,10 +339,10 @@ def _parse_pdf_with_pymupdf(
             "outline": outline,
             "section_unit_map": section_unit_map,
             "tables_index": tables_index,
-            "visuals_index": visuals_index,
+            "visual_assets": visuals_index,
         }
         return ParsedDocumentResult(
-            parser_version="pdf-ir/pymupdf-1.2",
+            parser_version="pdf-ir/pymupdf-1.3",
             manifest=manifest,
             ir_sequence_lines=units,
             ir_structure=ir_structure,
@@ -358,7 +362,8 @@ def parse_pdf_bytes(
 ) -> ParsedDocumentResult:
     opts = dict(options or {})
     extractor_warnings: list[dict[str, Any]] = []
-    if str(opts.get("pdf_extractor") or "pypdf").strip().lower() == "pymupdf":
+    extractor_mode = str(opts.get("pdf_extractor") or "auto").strip().lower()
+    if extractor_mode in {"auto", "pymupdf"}:
         enhanced = _parse_pdf_with_pymupdf(
             raw_bytes,
             filename=filename,
@@ -368,12 +373,13 @@ def parse_pdf_bytes(
         )
         if enhanced is not None:
             return enhanced
-        extractor_warnings.append(
-            {
-                "code": "PDF_ENHANCED_EXTRACTOR_UNAVAILABLE",
-                "message": "PyMuPDF (fitz) is not installed; falling back to pypdf text-only extraction.",
-            }
-        )
+        if extractor_mode == "pymupdf":
+            extractor_warnings.append(
+                {
+                    "code": "PDF_ENHANCED_EXTRACTOR_UNAVAILABLE",
+                    "message": "PyMuPDF (fitz) is not installed; falling back to pypdf text-only extraction.",
+                }
+            )
 
     try:
         from pypdf import PdfReader
@@ -448,13 +454,14 @@ def parse_pdf_bytes(
             bid = f"B{block_counter:05d}"
             uid = f"U{len(units) + 1:05d}"
             tagged = f"[{fname}#{bid} page:{page_num}]\n(empty text layer)"
+            sref = format_source_ref(fname, bid)
             units.append(
                 {
                     "unit_id": uid,
                     "unit_index": len(units),
                     "kind": "paragraph",
                     "scope": "body",
-                    "source_ref": bid,
+                    "source_ref": sref,
                     "locator": {"page_hint": page_num},
                     "section_id": sec_id,
                     "section_path": [f"Page {page_num}"],
@@ -470,7 +477,7 @@ def parse_pdf_bytes(
                     "unit_index": units[-1]["unit_index"],
                     "kind": "paragraph",
                     "scope": "body",
-                    "source_ref": bid,
+                    "source_ref": sref,
                     "section_id": sec_id,
                     "char_count": len(tagged),
                 }
@@ -483,13 +490,14 @@ def parse_pdf_bytes(
                 idx = len(units)
                 uid = f"U{idx + 1:05d}"
                 tagged = f"[{fname}#{bid} page:{page_num}]\n{para}"
+                sref = format_source_ref(fname, bid)
                 units.append(
                     {
                         "unit_id": uid,
                         "unit_index": idx,
                         "kind": "paragraph",
                         "scope": "body",
-                        "source_ref": bid,
+                        "source_ref": sref,
                         "locator": {"page_hint": page_num},
                         "section_id": sec_id,
                         "section_path": [f"Page {page_num}"],
@@ -505,7 +513,7 @@ def parse_pdf_bytes(
                         "unit_index": idx,
                         "kind": "paragraph",
                         "scope": "body",
-                        "source_ref": bid,
+                        "source_ref": sref,
                         "section_id": sec_id,
                         "char_count": len(tagged),
                     }
@@ -562,7 +570,7 @@ def parse_pdf_bytes(
         "estimated_tokens": max(1, total_chars // 2),
         "head_preview": head_preview,
         "tail_preview": tail_preview,
-        "stats": {
+        "counts": {
             "page_count": len(reader.pages),
             "unit_count": len(units),
             "total_chars": total_chars,
@@ -573,8 +581,8 @@ def parse_pdf_bytes(
         "integrity": integrity,
         "outline": outline,
         "tables_index": [],
-        "visuals_index": [],
-        "units_index": units_index,
+        "visual_assets": [],
+        "object_index": units_index,
         "warnings": warnings,
     }
     ir_structure = {

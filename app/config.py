@@ -7,7 +7,7 @@ from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
-RELAY_VERSION = "11.1.0"
+RELAY_VERSION = "11.3.0"
 BUILD_GIT_SHA = os.getenv("BUILD_GIT_SHA", "unknown")
 
 
@@ -111,6 +111,7 @@ class Settings(BaseSettings):
     continuation_anchor_reap_interval_seconds: float = Field(300.0, ge=10.0, le=86400.0)
     continuation_anchor_delete_grace_seconds: int = Field(86400, ge=0, le=2592000)
     continuation_anchor_reap_batch_limit: int = Field(500, ge=1, le=5000)
+    continuation_anchor_min_useful_seconds: int = Field(300, ge=0, le=86400, alias="CONTINUATION_ANCHOR_MIN_USEFUL_SECONDS")
 
     # Railway Serverless lifecycle coupling. The API sends a short private-network
     # wake signal when it receives application traffic; the Worker keeps polling
@@ -220,12 +221,27 @@ class Settings(BaseSettings):
     material_docx_max_zip_ratio: float = Field(default=100.0, ge=5.0, le=1000.0, alias="MATERIAL_DOCX_MAX_ZIP_RATIO")
     material_docx_max_uncompressed_bytes: int = Field(default=120 * 1024 * 1024, ge=1024 * 1024, le=1024 * 1024 * 1024, alias="MATERIAL_DOCX_MAX_UNCOMPRESSED_BYTES")
     material_chart_dpi: int = Field(default=120, ge=72, le=300, alias="MATERIAL_CHART_DPI")
-    material_pdf_extractor: Literal["pypdf", "pymupdf"] = Field(default="pypdf", alias="MATERIAL_PDF_EXTRACTOR")
+    material_pdf_extractor: Literal["auto", "pypdf", "pymupdf"] = Field(default="auto", alias="MATERIAL_PDF_EXTRACTOR")
     material_pdf_max_pages: int = Field(default=2000, ge=1, le=20000, alias="MATERIAL_PDF_MAX_PAGES")
+    material_gc_mode: Literal["off", "dry_run", "enforce"] = Field(default="off", alias="MATERIAL_GC_MODE")
     material_gc_enabled: bool = Field(default=False, alias="MATERIAL_GC_ENABLED")
     material_gc_interval_seconds: float = Field(default=600.0, ge=30.0, le=86400.0, alias="MATERIAL_GC_INTERVAL_SECONDS")
     material_gc_batch_limit: int = Field(default=100, ge=1, le=1000, alias="MATERIAL_GC_BATCH_LIMIT")
+    material_gc_max_attempts: int = Field(default=8, ge=1, le=50, alias="MATERIAL_GC_MAX_ATTEMPTS")
+    material_gc_lease_seconds: int = Field(default=120, ge=15, le=1800, alias="MATERIAL_GC_LEASE_SECONDS")
+    material_gc_backoff_seconds: int = Field(default=60, ge=10, le=3600, alias="MATERIAL_GC_BACKOFF_SECONDS")
     material_default_retention_seconds: int = Field(default=604800, ge=0, le=31536000, alias="MATERIAL_DEFAULT_RETENTION_SECONDS")
+    material_retention_source_seconds: int | None = Field(default=None, ge=0, le=31536000, alias="MATERIAL_RETENTION_SOURCE_SECONDS")
+    material_retention_derived_seconds: int | None = Field(default=None, ge=0, le=31536000, alias="MATERIAL_RETENTION_DERIVED_SECONDS")
+    material_retention_archive_seconds: int | None = Field(default=None, ge=0, le=31536000, alias="MATERIAL_RETENTION_ARCHIVE_SECONDS")
+
+    @property
+    def effective_material_gc_mode(self) -> Literal["off", "dry_run", "enforce"]:
+        if "material_gc_mode" in self.model_fields_set:
+            return self.material_gc_mode
+        if self.material_gc_enabled:
+            return "enforce"
+        return "off"
 
     @model_validator(mode="after")
     def _validate_material_data_plane_bounds(self) -> "Settings":

@@ -461,13 +461,20 @@ class RequestAcceptor:
         material_hashes: dict[str, str] = {}
         material_rows: list[dict[str, Any]] = []
         material_total_bytes = 0
+        from app.materials.status import UNUSABLE_WITH_INFLIGHT, is_material_retiring
+
         for material_id in effective_material_ids:
             material = (
                 material_snapshot.materials_by_id.get(str(material_id))
                 if material_snapshot is not None
                 else None
             )
-            if not material or material.get("status") in {"failed", "deleted", "reupload_required", "receiving", "binding"}:
+            if is_material_retiring(material):
+                raise ExecutionRequestError(
+                    status_code=409,
+                    detail={"code": "MATERIAL_RETIRING", "message": "材料已过期正在回收，请重新上传或物化。", "material_id": material_id},
+                )
+            if not material or material.get("status") in UNUSABLE_WITH_INFLIGHT:
                 raise ExecutionRequestError(status_code=409, detail=f"Material is not usable: {material_id}")
             material_rows.append(material)
             if material.get("material_kind") == "multimodal_sequence":
@@ -1091,6 +1098,37 @@ class RequestAcceptor:
                 exception_type=type(exc).__name__,
             )
             raise ExecutionRequestError(status_code=502, detail="Failed to accept Relay Request") from exc
+
+        if effective_material_ids and hasattr(repo, "extend_material_leases_v1"):
+            from datetime import datetime, timedelta, timezone
+            from app.materials.status import material_retention_seconds
+
+            try:
+                now_dt = datetime.now(timezone.utc)
+                base_secs = max(
+                    material_retention_seconds(settings, material_kind="source_document", purpose="source_document"),
+                    material_retention_seconds(settings, material_kind="multimodal_sequence"),
+                )
+                target_dt = now_dt + timedelta(seconds=max(0, base_secs))
+                sess_exp = session.get("expires_at")
+                if sess_exp:
+                    try:
+                        parsed_exp = datetime.fromisoformat(str(sess_exp).replace("Z", "+00:00"))
+                        if parsed_exp.tzinfo is None:
+                            parsed_exp = parsed_exp.replace(tzinfo=timezone.utc)
+                        grace_dt = parsed_exp + timedelta(seconds=int(getattr(settings, "session_expiry_safety_seconds", 900) or 900))
+                        if grace_dt > target_dt:
+                            target_dt = grace_dt
+                    except ValueError:
+                        pass
+                await repo.extend_material_leases_v1(
+                    tenant_id=tenant_id,
+                    conversation_hash=conversation_hash,
+                    material_ids=[str(mid) for mid in effective_material_ids],
+                    until_iso=target_dt.isoformat(),
+                )
+            except Exception:
+                log_warning(logger, "material_lease_extend_failed", session_id=str(session_id), exc_info=True)
 
         log_info(
             logger,

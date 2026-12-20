@@ -160,6 +160,46 @@ class ContinuationBinder:
             and topology.get("reusable_on_commit") is True
             and (placement is not None or not state.material_bindings)
         )
+        rejections: list[dict[str, Any]] = []
+        ttl_fallback_limited_by: dict[str, Any] | None = None
+        if can_store:
+            from app.core.continuation_ttl import admits, compute_envelope
+
+            projected_occs = getattr(state, "projected_material_occurrences", None) or ()
+            hist_bindings = getattr(state, "historical_pinned_bindings", None) or ()
+            ttl_bindings = (
+                hist_bindings
+                if projected_occs
+                else tuple(getattr(state, "material_bindings", None) or ()) + tuple(hist_bindings)
+            )
+            now_dt = datetime.now(timezone.utc)
+            env = compute_envelope(
+                created_at=now_dt,
+                retention_seconds=int(topology.get("retention_ttl_seconds") or 0),
+                occurrences=projected_occs,
+                bindings=ttl_bindings,
+            )
+            min_useful = int(getattr(self.settings, "continuation_anchor_min_useful_seconds", 300) or 0)
+            if not admits(
+                env,
+                now=now_dt,
+                safety_seconds=int(topology.get("anchor_safety_margin_seconds") or 0),
+                min_useful_seconds=min_useful,
+            ):
+                if (
+                    intent.get("requested_mode") == "require_stateful_anchor"
+                    or not intent.get("allow_fallback_to_full", True)
+                ):
+                    raise ProviderRequestError(
+                        "CONTINUATION_ANCHOR_TTL_INSUFFICIENT",
+                        "Material binding lifetime is too short for a stored continuation anchor",
+                    )
+                can_store = False
+                ttl_fallback_limited_by = env.limited_by
+                rejections.append({
+                    "reason": "anchor_ttl_envelope_insufficient",
+                    "limited_by": env.limited_by,
+                })
         interactions_rules = (state.snapshot.get("protocol_profile") or {}).get("continuation") or {}
         require_completion_evidence = (
             state.snapshot.get("protocol") == "gemini_interactions"
@@ -167,7 +207,6 @@ class ContinuationBinder:
                 interactions_rules.get("completion_evidence_version"), topology.get("completion_evidence_version"),
             )
         )
-        rejections: list[dict[str, Any]] = []
         matched_binding: ContinuationExecutionBinding | None = None
         head_diverged = False
         is_mutable_container = anchor_class == "mutable_session_container"
@@ -370,6 +409,9 @@ class ContinuationBinder:
             if storage_denied:
                 decision_reason = fallback_reason = "CONTINUATION_STORAGE_NOT_AUTHORIZED"
                 fallback_occurred = bool(topology.get("reusable_on_commit"))
+            elif ttl_fallback_limited_by is not None:
+                decision_reason = fallback_reason = "anchor_ttl_envelope_insufficient"
+                fallback_occurred = True
             elif mutable_container_tainted and can_store:
                 decision_reason = "mutable_container_tainted"
                 fallback_occurred = True

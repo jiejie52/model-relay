@@ -3,12 +3,32 @@ from __future__ import annotations
 from collections import deque
 import hashlib
 import json
+import re
 from typing import Any
 
 from app.config import Settings
+from app.materials.data_plane.materializer.composite import validate_composite_payload
+from app.materials.data_plane.naming import match_source_ref
 from app.materials.data_plane.parsing.integrity import ParseValidationError
 from app.persistence.object_storage import ObjectIntegrityError, ObjectLocation, StorageRegistry
 from app.v2_repository import RelayV2Repository
+
+_UNIT_TAG_BLOCK_RE = re.compile(
+    r"\[UNIT\b[^\]]*?\bref=\"([^\"]+)\"[^\]]*\]\n?(.*?)\n?\[/UNIT\]"
+    r"|<UNIT\b[^>]*?\bref=\"([^\"]+)\"[^>]*>\n?(.*?)\n?</UNIT>",
+    re.DOTALL,
+)
+
+
+def _merge_intervals(ranges: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    ordered = sorted(ranges)
+    merged: list[list[int]] = []
+    for s_val, e_val in ordered:
+        if merged and s_val <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], e_val)
+        else:
+            merged.append([s_val, e_val])
+    return [(a, b) for a, b in merged]
 
 
 class MaterialSlicer:
@@ -49,9 +69,20 @@ class MaterialSlicer:
             tenant_id=tenant_id,
             conversation_hash=conversation_hash,
         )
+        from app.materials.status import UNUSABLE_TERMINAL_OR_RETIRING, is_material_retiring
+
         if not row:
             raise ParseValidationError("SLICE_MATERIAL_NOT_FOUND", f"Material {material_id} not found", status_code=404)
-        if row.get("parse_status") != "ready" or not row.get("ir_sequence_object_id"):
+        if is_material_retiring(row):
+            raise ParseValidationError("MATERIAL_RETIRING", f"Material {material_id} is retiring and cannot be sliced", status_code=409)
+        if row.get("status") in UNUSABLE_TERMINAL_OR_RETIRING:
+            raise ParseValidationError("MATERIAL_NOT_USABLE", f"Material {material_id} is not usable (status={row.get('status')})", status_code=409)
+        mat_kind = str(row.get("material_kind") or "raw")
+        source_filename = str(row.get("filename") or material_id)
+        is_parsed_ir = row.get("parse_status") == "ready" and bool(row.get("ir_sequence_object_id"))
+        is_materialized_text = mat_kind == "materialized_text" and bool(row.get("object_id"))
+        is_composite = mat_kind == "multimodal_sequence" and bool(row.get("composite_object_id") or row.get("object_id"))
+        if not (is_parsed_ir or is_materialized_text or is_composite):
             raise ParseValidationError("SLICE_MATERIAL_NOT_PARSED", f"Material {material_id} is not ready for slicing", status_code=409)
 
         hard_char_cap = int(getattr(self.settings, "material_slice_hard_max_chars", 120000) or 120000)
@@ -92,13 +123,18 @@ class MaterialSlicer:
                     status_code=413,
                 )
 
+        target_oid = (
+            str(row["ir_sequence_object_id"])
+            if is_parsed_ir
+            else (str(row.get("composite_object_id") or row["object_id"]) if is_composite else str(row["object_id"]))
+        )
         obj = await self.repo.get_object(
-            str(row["ir_sequence_object_id"]),
+            target_oid,
             tenant_id=tenant_id,
             conversation_hash=conversation_hash,
         )
         if not obj:
-            raise ParseValidationError("IR_SEQUENCE_OBJECT_MISSING", "IR sequence object not found", status_code=404)
+            raise ParseValidationError("IR_SEQUENCE_OBJECT_MISSING", "Slice source object not found", status_code=404)
         loc = ObjectLocation(storage_id=obj["storage_id"], bucket=obj["bucket"], key=obj["object_key"])
         try:
             raw = await self.storage.get(loc.storage_id).read_verified_bytes(
@@ -108,19 +144,86 @@ class MaterialSlicer:
         except ObjectIntegrityError as exc:
             raise ParseValidationError("MATERIAL_INTEGRITY_MISMATCH", str(exc), status_code=500) from exc
 
+        if is_parsed_ir:
+            slice_units = [json.loads(line) for line in raw.decode("utf-8").splitlines() if line.strip()]
+        elif is_composite:
+            try:
+                payload = validate_composite_payload(json.loads(raw.decode("utf-8")))
+            except (UnicodeDecodeError, json.JSONDecodeError, ParseValidationError) as exc:
+                raise ParseValidationError("COMPOSITE_PAYLOAD_INVALID", f"Composite payload invalid: {exc}", status_code=422) from exc
+            slice_units = []
+            for idx, item in enumerate(payload.get("items") or ()):
+                if item.get("kind") == "text":
+                    uids = item.get("unit_ids") or []
+                    txt = str(item.get("text") or "")
+                    slice_units.append(
+                        {
+                            "unit_id": str(uids[0]) if uids else f"PART{idx + 1:05d}",
+                            "unit_index": idx,
+                            "kind": "text",
+                            "source_ref": str(item.get("source_material_id") or material_id),
+                            "section_id": None,
+                            "text": txt,
+                        }
+                    )
+                elif item.get("kind") == "material_ref":
+                    slice_units.append(
+                        {
+                            "unit_id": str(item.get("unit_id") or f"VIS{idx + 1:05d}"),
+                            "unit_index": idx,
+                            "kind": "visual",
+                            "source_ref": str(item.get("source_ref") or item.get("material_id") or ""),
+                            "section_id": None,
+                            "child_material_id": item.get("material_id"),
+                            "text": f"[VISUAL ref=\"{item.get('source_ref') or ''}\" material_id=\"{item.get('material_id') or ''}\" alt=\"{item.get('alt_text') or ''}\"]",
+                        }
+                    )
+        else:
+            full_text = raw.decode("utf-8", errors="replace")
+            matches = list(_UNIT_TAG_BLOCK_RE.finditer(full_text))
+            if matches:
+                slice_units = []
+                for idx, m in enumerate(matches):
+                    sref = (m.group(1) or m.group(3) or "").strip()
+                    body = (m.group(2) if m.group(2) is not None else (m.group(4) or ""))
+                    slice_units.append(
+                        {
+                            "unit_id": f"TXT{idx + 1:05d}",
+                            "unit_index": idx,
+                            "kind": "text",
+                            "source_ref": sref,
+                            "section_id": None,
+                            "text": body,
+                        }
+                    )
+            else:
+                slice_units = [
+                    {
+                        "unit_id": f"TXT{idx + 1:05d}",
+                        "unit_index": idx,
+                        "kind": "text",
+                        "source_ref": f"{source_filename}#L{idx + 1}",
+                        "section_id": None,
+                        "text": line,
+                    }
+                    for idx, line in enumerate(full_text.splitlines())
+                    if line
+                ]
+
+        merged_ranges = _merge_intervals(norm_ranges) if norm_ranges else []
         uid_set = set(unit_ids or ())
         sec_set = set(section_ids or ())
         ref_set = set(source_refs or ())
         type_set = {str(t).strip().lower() for t in (object_types or ()) if str(t).strip()}
-        has_selector = bool(
+        has_structural_selector = bool(
             uid_set
             or sec_set
             or ref_set
             or type_set
-            or norm_ranges
             or start_unit_index is not None
             or end_unit_index is not None
         )
+        has_selector = has_structural_selector or bool(merged_ranges)
         radius = max(0, min(int(context_radius_units or 0), 3))
 
         selected: list[dict[str, Any]] = []
@@ -165,10 +268,7 @@ class MaterialSlicer:
             used_chars += u_chars
             used_bytes += u_bytes
 
-        for line in raw.decode("utf-8").splitlines():
-            if not line.strip():
-                continue
-            unit = json.loads(line)
+        for unit in slice_units:
             txt = str(unit.get("text") or "")
             u_start = running_char_offset
             u_end = u_start + len(txt)
@@ -176,23 +276,13 @@ class MaterialSlicer:
             unit["_char_start"] = u_start
             unit["_char_end"] = u_end
 
-            if norm_ranges:
-                for r_start, r_end in norm_ranges:
-                    ov_start = max(u_start, r_start)
-                    ov_end = min(u_end, r_end)
-                    if ov_start < ov_end:
-                        sub = txt[ov_start - u_start : ov_end - u_start]
-                        _append_unit(unit, text_override=sub, span=(ov_start, ov_end))
-
             matched = not has_selector
-            if has_selector and not (
-                norm_ranges and not (uid_set or sec_set or ref_set or type_set or start_unit_index is not None or end_unit_index is not None)
-            ):
+            if has_structural_selector:
                 if uid_set and unit.get("unit_id") in uid_set:
                     matched = True
                 if sec_set and unit.get("section_id") in sec_set:
                     matched = True
-                if ref_set and unit.get("source_ref") in ref_set:
+                if ref_set and match_source_ref(str(unit.get("source_ref") or ""), source_filename, ref_set):
                     matched = True
                 if type_set and str(unit.get("kind") or "").lower() in type_set:
                     matched = True
@@ -211,6 +301,14 @@ class MaterialSlicer:
             elif pending_after > 0:
                 _append_unit(unit)
                 pending_after -= 1
+            elif merged_ranges:
+                # Only emit range slices when the unit was not already selected in full.
+                for r_start, r_end in merged_ranges:
+                    ov_start = max(u_start, r_start)
+                    ov_end = min(u_end, r_end)
+                    if ov_start < ov_end:
+                        sub = txt[ov_start - u_start : ov_end - u_start]
+                        _append_unit(unit, text_override=sub, span=(ov_start, ov_end))
 
             if radius > 0:
                 prev_window.append(unit)

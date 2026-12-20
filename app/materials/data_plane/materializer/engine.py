@@ -18,7 +18,7 @@ from app.materials.data_plane.materializer.recipe import (
     neutralize_closing_tag,
     normalize_recipe,
 )
-from app.materials.data_plane.naming import scoped_object_id
+from app.materials.data_plane.naming import match_source_ref, scoped_object_id, split_source_ref
 from app.materials.data_plane.parsing.integrity import ParseValidationError
 from app.observability import error as log_error, info as log_info
 from app.persistence.object_storage import ObjectIntegrityError, ObjectLocation, StorageRegistry
@@ -133,6 +133,7 @@ def _unit_matches_select(
     select: dict[str, Any],
     *,
     src_cfg: dict[str, Any],
+    source_filename: str = "",
     accounting: _MaterializeAccounting,
 ) -> bool:
     if not src_cfg.get("include_headers_footers", True) and unit.get("scope") in {"header", "footer"}:
@@ -157,7 +158,11 @@ def _unit_matches_select(
     elif mode == "section_ids":
         matched = str(unit.get("section_id") or "") in set(select.get("section_ids") or ())
     elif mode == "source_refs":
-        matched = str(unit.get("source_ref") or "") in set(select.get("source_refs") or ())
+        matched = match_source_ref(
+            str(unit.get("source_ref") or ""),
+            source_filename,
+            set(select.get("source_refs") or ()),
+        )
     elif mode == "unit_range":
         idx = int(unit.get("unit_index") or 0)
         start_i = int(select.get("start_unit_index") or 0)
@@ -183,6 +188,8 @@ class MaterializerEngine:
         conversation_hash: str,
         normalized_recipe: dict[str, Any],
     ) -> dict[str, dict[str, Any]]:
+        from app.materials.status import UNUSABLE_WITH_INFLIGHT, is_material_retiring, material_expires_at_iso
+
         source_ids = [s["material_id"] for s in normalized_recipe["sources"]]
         materials_map = await self.repo.get_materials_map(
             source_ids,
@@ -193,12 +200,27 @@ class MaterializerEngine:
             row = materials_map.get(mid)
             if not row:
                 raise ParseValidationError("RECIPE_SOURCE_NOT_FOUND", f"Source material {mid} not found in tenant/conversation scope", status_code=404)
+            if is_material_retiring(row):
+                raise ParseValidationError("MATERIAL_RETIRING", f"Source material {mid} is retiring and cannot be materialized", status_code=409)
+            if row.get("status") in UNUSABLE_WITH_INFLIGHT:
+                raise ParseValidationError("MATERIAL_NOT_USABLE", f"Source material {mid} is not usable (status={row.get('status')})", status_code=409)
             if row.get("parse_status") != "ready" or not row.get("ir_sequence_object_id"):
                 raise ParseValidationError(
                     "RECIPE_SOURCE_NOT_PARSED",
                     f"Source material {mid} must finish structured_ir parsing before materialization",
                     status_code=409,
                 )
+        until_iso = material_expires_at_iso(self.settings, material_kind="source_document", purpose="source_document")
+        if until_iso and hasattr(self.repo, "extend_material_leases_v1"):
+            try:
+                await self.repo.extend_material_leases_v1(
+                    tenant_id=tenant_id,
+                    conversation_hash=conversation_hash,
+                    material_ids=source_ids,
+                    until_iso=until_iso,
+                )
+            except Exception:
+                logger.warning("material_lease_extend_failed", exc_info=True)
         return materials_map
 
     async def _load_source_ir_lines(
@@ -319,15 +341,27 @@ class MaterializerEngine:
         recipe_sha: str,
         lease_lost_event: asyncio.Event | None,
     ) -> dict[str, Any]:
+        from app.materials.status import material_expires_at_iso
+
         max_part_bytes = int(normalized["max_part_bytes"])
         max_visuals_per_part = int(self.settings.material_max_composite_visuals_per_part)
         output_mode = normalized["output_mode"]
+        wrap_style = str(normalized.get("wrap_style") or "bracket")
         dedup_visuals = bool(normalized["deduplicate_visuals_within_part"])
         backend = self.storage.get(self.settings.default_storage_id)
         now_dt = utcnow()
         now_iso = now_dt.isoformat()
-        retention_secs = int(getattr(self.settings, "material_default_retention_seconds", 0) or 0)
-        expires_at_iso = (now_dt + timedelta(seconds=retention_secs)).isoformat() if retention_secs > 0 else None
+        target_kind = (
+            "archive_bundle"
+            if output_mode == "archive_bundle"
+            else ("multimodal_sequence" if output_mode == "multimodal_sequence" else "materialized_text")
+        )
+        expires_at_iso = material_expires_at_iso(
+            self.settings,
+            material_kind=target_kind,
+            purpose=normalized.get("purpose"),
+            now=now_dt,
+        )
 
         accounting = _MaterializeAccounting()
         materialized_parts: list[dict[str, Any]] = []
@@ -420,7 +454,7 @@ class MaterializerEngine:
 
             material_id = f"{mat_prefix}_{stable_hash((tenant_id, conversation_hash, recipe_sha, p_idx, digest))[:24]}"
             idempotency_key = f"materialize:{recipe_sha[:32]}:{p_idx}"
-            purpose = "archive" if mat_kind == "archive_bundle" else "inference_input"
+            purpose = "archive" if mat_kind == "archive_bundle" else str(normalized.get("purpose") or "archive")
             mat_meta = {
                 "_relay_material_intent": {
                     "purpose": purpose,
@@ -537,9 +571,9 @@ class MaterializerEngine:
 
         def _append_section(sec: dict[str, str]) -> str:
             tag = sec.get("container_tag") or ""
-            body = neutralize_closing_tag(sec.get("content") or "", tag or None)
+            body = neutralize_closing_tag(sec.get("content") or "", tag or None, style=wrap_style)
             if tag:
-                return f"{format_open_tag(tag)}\n{body}\n{format_close_tag(tag)}"
+                return f"{format_open_tag(tag, style=wrap_style)}\n{body}\n{format_close_tag(tag, style=wrap_style)}"
             return body
 
         if normalized.get("preamble_text"):
@@ -577,6 +611,9 @@ class MaterializerEngine:
                 cid = str(lrow.get("child_material_id") or "")
                 if ref:
                     visual_by_ref[ref] = lrow
+                    _, bare_ref = split_source_ref(ref)
+                    if bare_ref and bare_ref not in visual_by_ref:
+                        visual_by_ref[bare_ref] = lrow
                 if cid:
                     child_ids.append(cid)
             child_rows_map = (
@@ -594,13 +631,20 @@ class MaterializerEngine:
                 conversation_hash=conversation_hash,
                 ir_sequence_object_id=str(src_row["ir_sequence_object_id"]),
             )
+            src_filename = str(src_row.get("filename") or "")
 
             opened_tag = False
             for raw_line in ir_lines:
                 if not raw_line.strip():
                     continue
                 unit = json.loads(raw_line)
-                if not _unit_matches_select(unit, select, src_cfg=src_cfg, accounting=accounting):
+                if not _unit_matches_select(
+                    unit,
+                    select,
+                    src_cfg=src_cfg,
+                    source_filename=src_filename,
+                    accounting=accounting,
+                ):
                     continue
 
                 accounting.selected_units += 1
@@ -608,9 +652,10 @@ class MaterializerEngine:
                 vis_info = unit.get("visual") if isinstance(unit.get("visual"), dict) else None
                 uid = str(unit.get("unit_id") or "")
                 sref = str(unit.get("source_ref") or "")
+                _, bare_sref = split_source_ref(sref)
 
                 if wrap_tag and not opened_tag:
-                    open_str = format_open_tag(wrap_tag, wrap_attrs) + "\n"
+                    open_str = format_open_tag(wrap_tag, wrap_attrs, style=wrap_style) + "\n"
                     if not acc.is_empty() and acc.text_bytes + len(open_str.encode("utf-8")) > max_part_bytes:
                         await flush_part()
                     acc.append_text(open_str, source_material_id=mid, count_chars=True)
@@ -622,27 +667,28 @@ class MaterializerEngine:
                         accounting.emitted_units += 1
                         continue
                     if output_mode in {"multimodal_sequence", "archive_bundle"}:
-                        if sref not in visual_by_ref:
+                        vis_lineage = visual_by_ref.get(sref) or (visual_by_ref.get(bare_sref) if bare_sref else None)
+                        if vis_lineage is None:
                             accounting.unavailable_objects.append({"source_material_id": mid, "source_ref": sref, "reason": "VISUAL_LINEAGE_MISSING"})
                             if normalized["on_missing_visual"] == "fail_closed":
                                 raise ParseValidationError("MATERIALIZE_VISUAL_MISSING", f"Visual child missing for {sref}", status_code=409)
                             raw_txt = str(unit.get("text") or "").strip()
                             if raw_txt:
                                 accounting.selected_unit_chars += len(raw_txt)
-                                safe_txt = neutralize_closing_tag(raw_txt, wrap_tag)
+                                safe_txt = neutralize_closing_tag(raw_txt, wrap_tag, style=wrap_style)
                                 if not acc.is_empty() and acc.text_bytes + len(safe_txt.encode("utf-8")) > max_part_bytes:
                                     if wrap_tag and opened_tag:
-                                        acc.append_text("\n" + format_close_tag(wrap_tag), source_material_id=mid, count_chars=True)
+                                        acc.append_text("\n" + format_close_tag(wrap_tag, style=wrap_style), source_material_id=mid, count_chars=True)
                                     await flush_part()
                                     if wrap_tag:
-                                        acc.append_text(format_open_tag(wrap_tag, wrap_attrs) + "\n", source_material_id=mid, count_chars=True)
+                                        acc.append_text(format_open_tag(wrap_tag, wrap_attrs, style=wrap_style) + "\n", source_material_id=mid, count_chars=True)
                                         opened_tag = True
                                 acc.append_text(safe_txt, source_material_id=mid, unit_id=uid, count_chars=True)
                                 accounting.emitted_unit_chars += len(raw_txt)
                             accounting.emitted_units += 1
                             continue
 
-                        child_material_id = str(visual_by_ref[sref]["child_material_id"])
+                        child_material_id = str(vis_lineage["child_material_id"])
                         crow = child_rows_map.get(child_material_id)
                         if not crow or crow.get("status") != "ready" or not crow.get("sha256"):
                             raise ParseValidationError("MATERIALIZE_VISUAL_UNAVAILABLE", f"Visual child {child_material_id} is unavailable", status_code=409)
@@ -659,7 +705,7 @@ class MaterializerEngine:
                                 acc.append_text("\n" + format_close_tag(wrap_tag), source_material_id=mid, count_chars=True)
                             await flush_part()
                             if wrap_tag:
-                                acc.append_text(format_open_tag(wrap_tag, wrap_attrs) + "\n", source_material_id=mid, count_chars=True)
+                                acc.append_text(format_open_tag(wrap_tag, wrap_attrs, style=wrap_style) + "\n", source_material_id=mid, count_chars=True)
                                 opened_tag = True
 
                         if not (dedup_visuals and child_material_id in acc.visual_ids):
@@ -676,14 +722,14 @@ class MaterializerEngine:
                         fallback_txt = str(unit.get("text") or "").strip()
                         if fallback_txt:
                             accounting.selected_unit_chars += len(fallback_txt)
-                            safe_txt = neutralize_closing_tag(fallback_txt, wrap_tag)
+                            safe_txt = neutralize_closing_tag(fallback_txt, wrap_tag, style=wrap_style)
                             tb = len(safe_txt.encode("utf-8"))
                             if not acc.is_empty() and acc.text_bytes + tb > max_part_bytes:
                                 if wrap_tag and opened_tag:
-                                    acc.append_text("\n" + format_close_tag(wrap_tag), source_material_id=mid, count_chars=True)
+                                    acc.append_text("\n" + format_close_tag(wrap_tag, style=wrap_style), source_material_id=mid, count_chars=True)
                                 await flush_part()
                                 if wrap_tag:
-                                    acc.append_text(format_open_tag(wrap_tag, wrap_attrs) + "\n", source_material_id=mid, count_chars=True)
+                                    acc.append_text(format_open_tag(wrap_tag, wrap_attrs, style=wrap_style) + "\n", source_material_id=mid, count_chars=True)
                                     opened_tag = True
                             acc.append_text(safe_txt, source_material_id=mid, unit_id=uid, count_chars=True)
                             accounting.emitted_unit_chars += len(fallback_txt)
@@ -695,38 +741,42 @@ class MaterializerEngine:
                     accounting.emitted_units += 1
                     continue
                 accounting.selected_unit_chars += len(raw_txt)
-                safe_txt = neutralize_closing_tag(raw_txt, wrap_tag)
+                safe_txt = neutralize_closing_tag(raw_txt, wrap_tag, style=wrap_style)
                 if unit_tag:
-                    src_filename = str(src_row.get("filename") or "")
                     override_attrs = (
-                        unit_attr_overrides.get(f"{src_filename}#{sref}")
-                        if src_filename and sref
-                        else None
-                    ) or unit_attr_overrides.get(sref) or {}
+                        unit_attr_overrides.get(sref)
+                        or (unit_attr_overrides.get(f"{src_filename}#{bare_sref}") if src_filename and bare_sref else None)
+                        or (unit_attr_overrides.get(bare_sref) if bare_sref else None)
+                        or {}
+                    )
                     u_attrs = {"ref": sref, **override_attrs}
-                    safe_txt = f"{format_open_tag(unit_tag, u_attrs)}\n{neutralize_closing_tag(safe_txt, unit_tag)}\n{format_close_tag(unit_tag)}"
+                    safe_txt = (
+                        f"{format_open_tag(unit_tag, u_attrs, style=wrap_style)}\n"
+                        f"{neutralize_closing_tag(safe_txt, unit_tag, style=wrap_style)}\n"
+                        f"{format_close_tag(unit_tag, style=wrap_style)}"
+                    )
 
                 tb = len(safe_txt.encode("utf-8"))
                 if tb > _HARD_MAX_SINGLE_OBJECT_BYTES:
                     raise ParseValidationError("MATERIAL_UNIT_OVERSIZED", f"Single UNIT {sref or uid} exceeds 16 MiB limit", status_code=413)
                 if not acc.is_empty() and acc.text_bytes + tb > max_part_bytes:
                     if wrap_tag and opened_tag:
-                        acc.append_text("\n" + format_close_tag(wrap_tag), source_material_id=mid, count_chars=True)
+                        acc.append_text("\n" + format_close_tag(wrap_tag, style=wrap_style), source_material_id=mid, count_chars=True)
                     await flush_part()
                     if wrap_tag:
-                        acc.append_text(format_open_tag(wrap_tag, wrap_attrs) + "\n", source_material_id=mid, count_chars=True)
+                        acc.append_text(format_open_tag(wrap_tag, wrap_attrs, style=wrap_style) + "\n", source_material_id=mid, count_chars=True)
                         opened_tag = True
                 acc.append_text(safe_txt, source_material_id=mid, unit_id=uid, count_chars=True)
                 accounting.emitted_unit_chars += len(raw_txt)
                 accounting.emitted_units += 1
                 if acc.text_bytes >= max_part_bytes:
                     if wrap_tag and opened_tag:
-                        acc.append_text("\n" + format_close_tag(wrap_tag), source_material_id=mid, count_chars=True)
+                        acc.append_text("\n" + format_close_tag(wrap_tag, style=wrap_style), source_material_id=mid, count_chars=True)
                         opened_tag = False
                     await flush_part()
 
             if wrap_tag and opened_tag:
-                acc.append_text("\n" + format_close_tag(wrap_tag), source_material_id=mid, count_chars=True)
+                acc.append_text("\n" + format_close_tag(wrap_tag, style=wrap_style), source_material_id=mid, count_chars=True)
 
             if src_cfg.get("include_integrity_block"):
                 manifest_obj = await self._load_source_manifest(
@@ -826,6 +876,12 @@ class MaterializerEngine:
                 }
             )
             manifest_material_id = f"mat_man_{stable_hash((tenant_id, conversation_hash, recipe_sha, m_digest))[:24]}"
+            manifest_expires_at = material_expires_at_iso(
+                self.settings,
+                material_kind="archive_bundle",
+                purpose="archive",
+                now=now_dt,
+            )
             await self.repo.upsert_material(
                 {
                     "id": manifest_material_id,
@@ -854,8 +910,24 @@ class MaterializerEngine:
                     "referenced_visual_material_ids": [],
                     "metadata": {"_relay_material_intent": {"purpose": "archive", "inference_usable": False}},
                     "created_at": now_iso,
+                    **({"expires_at": manifest_expires_at} if manifest_expires_at else {}),
                 }
             )
+            manifest_lineage = [
+                {
+                    "tenant_id": tenant_id,
+                    "conversation_hash": conversation_hash,
+                    "child_material_id": manifest_material_id,
+                    "parent_material_id": part_mid,
+                    "relation": "materialized_part",
+                    "source_ref": f"part={part_idx}",
+                    "part_index": part_idx,
+                    "metadata": {"recipe_sha256": recipe_sha},
+                }
+                for part_idx, part_mid in enumerate(part_material_ids)
+            ]
+            if manifest_lineage:
+                await self.repo.upsert_material_lineage(manifest_lineage)
 
         return {
             "schema_version": "relay-materialize-result/1",
