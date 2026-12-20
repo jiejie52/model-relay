@@ -5,7 +5,11 @@ import re
 from typing import Any
 
 from app.materials.data_plane.parsing.base import ParsedDocumentResult
-from app.materials.data_plane.parsing.integrity import build_head_tail_previews, compute_ir_integrity
+from app.materials.data_plane.parsing.integrity import (
+    ParseValidationError,
+    build_head_tail_previews,
+    compute_ir_integrity,
+)
 
 PARSER_VERSION = "text-ir/1.1"
 _HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
@@ -13,7 +17,17 @@ _DEFAULT_UNIT_TARGET_CHARS = 4000
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[。！？.!?;；\n])\s*")
 
 
-def _decode_text(raw_bytes: bytes) -> tuple[str, list[dict[str, Any]]]:
+def _decode_text(raw_bytes: bytes, *, encoding_policy: str = "auto_fallback") -> tuple[str, list[dict[str, Any]]]:
+    policy = str(encoding_policy or "auto_fallback").strip().lower()
+    if policy == "strict_utf8":
+        try:
+            return raw_bytes.decode("utf-8-sig"), []
+        except UnicodeDecodeError as exc:
+            raise ParseValidationError(
+                "TEXT_ENCODING_INVALID",
+                "Source text is not valid UTF-8 under strict_utf8 encoding_policy",
+                status_code=422,
+            ) from exc
     warnings: list[dict[str, Any]] = []
     for encoding in ("utf-8-sig", "utf-8", "gb18030"):
         try:
@@ -62,7 +76,8 @@ def parse_text_bytes(
     opts = dict(options or {})
     unit_target_chars = max(500, min(int(opts.get("text_unit_target_chars") or _DEFAULT_UNIT_TARGET_CHARS), 8000))
     preview_max_chars = max(0, min(int(opts.get("preview_max_chars") if opts.get("preview_max_chars") is not None else 2000), 4000))
-    text, warnings = _decode_text(raw_bytes)
+    encoding_policy = str(opts.get("encoding_policy") or "auto_fallback").strip().lower()
+    text, warnings = _decode_text(raw_bytes, encoding_policy=encoding_policy)
     text = text.replace("\r\n", "\n").replace("\r", "\n")
     sha256 = hashlib.sha256(raw_bytes).hexdigest()
     document_id = "doc_" + sha256[:16]

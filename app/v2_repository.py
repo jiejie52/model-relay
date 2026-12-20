@@ -2082,6 +2082,83 @@ class RelayV2Repository(RelayRepository):
         )
         return bool(rows)
 
+    async def reclaim_failed_sync_material_task_v1(
+        self,
+        *,
+        task_id: str | UUID,
+        worker_id: str,
+        lease_seconds: int,
+        expected_payload_sha256: str,
+    ) -> dict[str, Any] | None:
+        result = await self.backend.rpc(
+            "reclaim_failed_sync_material_task_v1",
+            {
+                "p_task_id": str(task_id),
+                "p_worker_id": worker_id,
+                "p_lease_seconds": int(lease_seconds),
+                "p_expected_payload_sha256": str(expected_payload_sha256),
+            },
+        )
+        if isinstance(result, list):
+            return result[0] if result else None
+        return result if isinstance(result, dict) else None
+
+    async def mark_expired_materials_retiring_v1(self, *, batch_limit: int = 100) -> list[dict[str, Any]]:
+        raw = await self.backend.rpc(
+            "mark_expired_materials_retiring_v1",
+            {"p_batch_limit": min(1000, max(1, int(batch_limit)))},
+        )
+        return raw if isinstance(raw, list) else []
+
+    async def list_retiring_materials(self, *, limit: int = 100) -> list[dict[str, Any]]:
+        return await self.backend.select(
+            "relay_materials",
+            filters={"status": "eq.retiring"},
+            order="retired_at.asc,created_at.asc",
+            limit=min(1000, max(1, int(limit))),
+        )
+
+    async def is_object_referenced_by_active_material(
+        self,
+        object_id: str,
+        *,
+        exclude_material_id: str,
+    ) -> bool:
+        for col in (
+            "object_id",
+            "manifest_object_id",
+            "ir_sequence_object_id",
+            "ir_structure_object_id",
+            "composite_object_id",
+        ):
+            rows = await self.backend.select(
+                "relay_materials",
+                filters={
+                    col: f"eq.{object_id}",
+                    "id": f"neq.{exclude_material_id}",
+                    "status": "neq.deleted",
+                },
+                select="id",
+                limit=1,
+            )
+            if rows:
+                return True
+        return False
+
+    async def finalize_deleted_material_v1(self, material_id: str) -> bool:
+        result = await self.backend.rpc(
+            "finalize_deleted_material_v1",
+            {"p_material_id": str(material_id)},
+        )
+        return bool(result)
+
+    async def reap_expired_material_tasks_v1(self, *, batch_limit: int = 500) -> int:
+        raw = await self.backend.rpc(
+            "reap_expired_material_tasks_v1",
+            {"p_batch_limit": min(5000, max(1, int(batch_limit)))},
+        )
+        return int(raw or 0)
+
     async def reap_continuation_anchors(
         self,
         *,

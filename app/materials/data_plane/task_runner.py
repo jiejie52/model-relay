@@ -4,6 +4,7 @@ import asyncio
 from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
 import hashlib
+from datetime import timedelta
 import inspect
 import json
 import logging
@@ -40,6 +41,18 @@ class MaterialCpuPool:
         self._inflight = 0
         self._last_used_mono = time.monotonic()
         self._lock = asyncio.Lock()
+        self._consecutive_timeouts = 0
+
+    async def note_timeout(self) -> None:
+        """Record a parse timeout and recycle the pool if repeated timeouts stall workers."""
+        async with self._lock:
+            self._consecutive_timeouts += 1
+            should_recycle = self._consecutive_timeouts >= 2 and self._inflight == 0
+            if should_recycle:
+                self._consecutive_timeouts = 0
+        if should_recycle:
+            log_warning(logger, "material_cpu_pool_recycled_after_timeouts")
+            await self.shutdown(wait=False)
 
     def _ensure_executor(self) -> ProcessPoolExecutor:
         if self._executor is None:
@@ -70,8 +83,12 @@ class MaterialCpuPool:
                 from functools import partial
 
                 call = partial(fn, *args, **kwargs)
-                return await loop.run_in_executor(executor, call)
-            return await loop.run_in_executor(executor, fn, *args)
+                result = await loop.run_in_executor(executor, call)
+            else:
+                result = await loop.run_in_executor(executor, fn, *args)
+            async with self._lock:
+                self._consecutive_timeouts = 0
+            return result
         except BrokenProcessPool as exc:
             log_error(logger, "material_cpu_pool_broken", exc_info=True)
             await self.shutdown(wait=False)
@@ -170,6 +187,7 @@ class MaterialTaskRunner:
                         timeout=parse_timeout,
                     )
                 except asyncio.TimeoutError as exc:
+                    await self.cpu_pool.note_timeout()
                     raise ParseValidationError(
                         "MATERIAL_PARSE_TIMEOUT",
                         f"Material parse exceeded {parse_timeout:.1f}s timeout",
@@ -329,7 +347,8 @@ class MaterialTaskRunner:
                 min(300, int(self.settings.material_chart_dpi)),
             ),
         )
-        effective_preview_chars = max(50, min(int(caller_opts.get("preview_max_chars") or 200), 1000))
+        raw_preview = caller_opts.get("preview_max_chars")
+        effective_preview_chars = 2000 if raw_preview is None else max(0, min(int(raw_preview), 4000))
         parse_options = {
             **caller_opts,
             "max_visuals_per_source": effective_max_visuals,
@@ -337,6 +356,8 @@ class MaterialTaskRunner:
             "max_uncompressed_bytes": effective_uncompressed,
             "chart_dpi": effective_chart_dpi,
             "preview_max_chars": effective_preview_chars,
+            "pdf_extractor": str(getattr(self.settings, "material_pdf_extractor", "pypdf") or "pypdf"),
+            "max_pdf_pages": int(getattr(self.settings, "material_pdf_max_pages", 2000) or 2000),
         }
         parsed = await self.cpu_pool.run(
             parse_document_bytes,
@@ -348,7 +369,10 @@ class MaterialTaskRunner:
         )
 
         backend = self.storage.get(self.settings.default_storage_id)
-        now_iso = utcnow().isoformat()
+        now_dt = utcnow()
+        now_iso = now_dt.isoformat()
+        retention_secs = int(getattr(self.settings, "material_default_retention_seconds", 0) or 0)
+        expires_at_iso = (now_dt + timedelta(seconds=retention_secs)).isoformat() if retention_secs > 0 else None
 
         # 1. Host derived visual assets deterministically and idempotently (upsert=True).
         visual_index_by_asset = {
@@ -432,6 +456,7 @@ class MaterialTaskRunner:
                     "parse_mode": "none",
                     "metadata": vis_meta,
                     "created_at": now_iso,
+                    **({"expires_at": expires_at_iso} if expires_at_iso else {}),
                 }
             )
             await self.repo.upsert_material_fallback(

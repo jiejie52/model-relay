@@ -24,6 +24,21 @@ MAX_ZIP_ENTRY_BYTES = 30 * 1024 * 1024
 DEFAULT_MAX_UNCOMPRESSED_BYTES = 120 * 1024 * 1024
 
 
+def normalize_zip_part_name(name: str) -> str:
+    """Normalize an OOXML zip member name while rejecting traversal, drive prefixes, and NUL bytes."""
+    raw = str(name or "").replace("\\", "/")
+    if not raw or "\x00" in raw:
+        raise ZipIntegrityError("DOCX_PATH_TRAVERSAL", "DOCX entry name is empty or contains NUL")
+    if len(raw) >= 2 and raw[1] == ":" and raw[0].isalpha():
+        raise ZipIntegrityError("DOCX_PATH_TRAVERSAL", "DOCX entry path must not include drive prefix")
+    if raw.startswith("../") or raw == "..":
+        raise ZipIntegrityError("DOCX_PATH_TRAVERSAL", "DOCX archive contains an unsafe entry path")
+    cleaned = posixpath.normpath(raw.lstrip("/"))
+    if cleaned in {"", "."} or cleaned == ".." or cleaned.startswith("../") or cleaned.startswith("/"):
+        raise ZipIntegrityError("DOCX_PATH_TRAVERSAL", "DOCX archive contains an unsafe entry path")
+    return cleaned
+
+
 def _is_unsafe_zip_member(name: str) -> bool:
     if not name or "\x00" in name:
         return True
@@ -39,7 +54,7 @@ def _is_unsafe_zip_member(name: str) -> bool:
 
 
 def _canonical_zip_member_key(name: str) -> str:
-    return posixpath.normpath(name.replace("\\", "/")).lower()
+    return normalize_zip_part_name(name).lower()
 
 
 def validate_docx_archive(
@@ -104,6 +119,8 @@ def read_zip_member_bounded(
     name: str,
     *,
     max_bytes: int = MAX_ZIP_ENTRY_BYTES,
+    running_total: list[int] | None = None,
+    max_total_bytes: int | None = None,
 ) -> bytes:
     """Read a zip entry while counting actual decompressed bytes to defeat forged zip headers."""
     chunks: list[bytes] = []
@@ -116,6 +133,10 @@ def read_zip_member_bounded(
             total += len(chunk)
             if total > max_bytes:
                 raise ZipIntegrityError("DOCX_ZIP_BOMB", f"Actual decompressed size of {name} exceeded {max_bytes} bytes")
+            if running_total is not None:
+                running_total[0] += len(chunk)
+                if max_total_bytes is not None and running_total[0] > max_total_bytes:
+                    raise ZipIntegrityError("DOCX_ZIP_BOMB", f"Cumulative decompressed DOCX payload exceeded {max_total_bytes} bytes")
             chunks.append(chunk)
     return b"".join(chunks)
 

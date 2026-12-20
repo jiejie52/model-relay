@@ -3,11 +3,11 @@ import hashlib
 import os
 from typing import Literal
 
-from pydantic import Field, SecretStr
+from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
-RELAY_VERSION = "11.0.2"
+RELAY_VERSION = "11.1.0"
 BUILD_GIT_SHA = os.getenv("BUILD_GIT_SHA", "unknown")
 
 
@@ -186,21 +186,22 @@ class Settings(BaseSettings):
     material_prefetch_concurrency: int = Field(8, ge=1, le=24)
     material_prefetch_max_total_bytes: int = Field(64 * 1024 * 1024, ge=4 * 1024 * 1024, le=256 * 1024 * 1024)
 
-    # Relay 11.0.0 Material Data Plane & fault-isolated material worker settings.
+    # Relay 11.1.0 Material Data Plane, fault-isolated material worker, P1 primitives & P2 GC settings.
     worker_role: Literal["all", "inference", "material"] = Field(default="all", alias="WORKER_ROLE")
     material_execution_pool: str = Field(default="material_default", alias="MATERIAL_EXECUTION_POOL")
     worker_material_execution_pools: str = Field(default="material_default", alias="WORKER_MATERIAL_EXECUTION_POOLS")
     material_worker_wake_url: str | None = Field(default=None, alias="MATERIAL_WORKER_WAKE_URL")
     material_worker_concurrency: int = Field(default=2, ge=1, le=16, alias="MATERIAL_WORKER_CONCURRENCY")
-    material_cpu_pool_max_workers: int = Field(default=2, ge=1, le=16, alias="MATERIAL_CPU_POOL_MAX_WORKERS")
+    material_cpu_pool_max_workers: int = Field(default=1, ge=1, le=16, alias="MATERIAL_CPU_POOL_MAX_WORKERS")
     material_cpu_pool_max_tasks_per_child: int = Field(default=20, ge=1, le=500, alias="MATERIAL_CPU_POOL_MAX_TASKS_PER_CHILD")
     material_cpu_pool_idle_shutdown_seconds: float = Field(default=60.0, ge=5.0, le=3600.0, alias="MATERIAL_CPU_POOL_IDLE_SHUTDOWN_SECONDS")
-    material_task_lease_seconds: int = Field(default=120, ge=30, le=1800, alias="MATERIAL_TASK_LEASE_SECONDS")
-    material_task_heartbeat_seconds: float = Field(default=25.0, ge=5.0, le=300.0, alias="MATERIAL_TASK_HEARTBEAT_SECONDS")
-    material_parse_sync_timeout_seconds: float = Field(default=15.0, gt=0.0, le=120.0, alias="MATERIAL_PARSE_SYNC_TIMEOUT_SECONDS")
+    material_task_lease_seconds: int = Field(default=180, ge=30, le=1800, alias="MATERIAL_TASK_LEASE_SECONDS")
+    material_task_heartbeat_seconds: float = Field(default=30.0, ge=5.0, le=300.0, alias="MATERIAL_TASK_HEARTBEAT_SECONDS")
+    material_parse_sync_timeout_seconds: float = Field(default=30.0, gt=0.0, le=120.0, alias="MATERIAL_PARSE_SYNC_TIMEOUT_SECONDS")
     material_parse_timeout_seconds: float = Field(default=180.0, gt=0.0, le=1800.0, alias="MATERIAL_PARSE_TIMEOUT_SECONDS")
     material_parse_sync_max_bytes: int = Field(default=512 * 1024, gt=0, le=20 * 1024 * 1024, alias="MATERIAL_PARSE_SYNC_MAX_BYTES")
     material_materialize_sync_timeout_seconds: float = Field(default=30.0, gt=0.0, le=180.0, alias="MATERIAL_MATERIALIZE_SYNC_TIMEOUT_SECONDS")
+    material_materialize_sync_max_bytes: int = Field(default=512 * 1024, gt=0, le=20 * 1024 * 1024, alias="MATERIAL_MATERIALIZE_SYNC_MAX_BYTES")
     material_max_part_bytes_default: int = Field(default=3 * 1024 * 1024, ge=64 * 1024, le=8 * 1024 * 1024, alias="MATERIAL_MAX_PART_BYTES_DEFAULT")
     material_max_part_bytes_cap: int = Field(default=8 * 1024 * 1024, ge=64 * 1024, le=16 * 1024 * 1024, alias="MATERIAL_MAX_PART_BYTES_CAP")
     material_max_visuals_per_source: int = Field(default=0, ge=0, le=2048, alias="MATERIAL_MAX_VISUALS_PER_SOURCE")
@@ -208,13 +209,31 @@ class Settings(BaseSettings):
     material_max_composite_visuals_per_part: int = Field(default=64, ge=1, le=256, alias="MATERIAL_MAX_COMPOSITE_VISUALS_PER_PART")
     material_max_total_visuals_per_request: int = Field(default=128, ge=1, le=512, alias="MATERIAL_MAX_TOTAL_VISUALS_PER_REQUEST")
     material_inline_prefetch_budget_bytes: int = Field(default=64 * 1024 * 1024, ge=1024 * 1024, le=256 * 1024 * 1024, alias="MATERIAL_INLINE_PREFETCH_BUDGET_BYTES")
-    material_scan_max_pattern_chars: int = Field(default=256, ge=16, le=1024, alias="MATERIAL_SCAN_MAX_PATTERN_CHARS")
-    material_scan_regex_timeout_seconds: float = Field(default=0.1, gt=0.0, le=5.0, alias="MATERIAL_SCAN_REGEX_TIMEOUT_SECONDS")
+    material_scan_max_pattern_chars: int = Field(default=500, ge=16, le=1024, alias="MATERIAL_SCAN_MAX_PATTERN_CHARS")
+    material_scan_regex_timeout_seconds: float = Field(default=0.05, gt=0.0, le=5.0, alias="MATERIAL_SCAN_REGEX_TIMEOUT_SECONDS")
+    material_scan_timeout_seconds: float = Field(default=10.0, gt=0.0, le=60.0, alias="MATERIAL_SCAN_TIMEOUT_SECONDS")
+    material_scan_max_hits: int = Field(default=500, ge=1, le=2000, alias="MATERIAL_SCAN_MAX_HITS")
     material_slice_default_max_bytes: int = Field(default=64 * 1024, ge=1024, le=512 * 1024, alias="MATERIAL_SLICE_DEFAULT_MAX_BYTES")
     material_slice_hard_max_bytes: int = Field(default=256 * 1024, ge=4 * 1024, le=2 * 1024 * 1024, alias="MATERIAL_SLICE_HARD_MAX_BYTES")
+    material_slice_default_max_chars: int = Field(default=40000, ge=500, le=120000, alias="MATERIAL_SLICE_DEFAULT_MAX_CHARS")
+    material_slice_hard_max_chars: int = Field(default=120000, ge=1000, le=500000, alias="MATERIAL_SLICE_HARD_MAX_CHARS")
     material_docx_max_zip_ratio: float = Field(default=100.0, ge=5.0, le=1000.0, alias="MATERIAL_DOCX_MAX_ZIP_RATIO")
     material_docx_max_uncompressed_bytes: int = Field(default=120 * 1024 * 1024, ge=1024 * 1024, le=1024 * 1024 * 1024, alias="MATERIAL_DOCX_MAX_UNCOMPRESSED_BYTES")
-    material_chart_dpi: int = Field(default=150, ge=72, le=300, alias="MATERIAL_CHART_DPI")
+    material_chart_dpi: int = Field(default=120, ge=72, le=300, alias="MATERIAL_CHART_DPI")
+    material_pdf_extractor: Literal["pypdf", "pymupdf"] = Field(default="pypdf", alias="MATERIAL_PDF_EXTRACTOR")
+    material_pdf_max_pages: int = Field(default=2000, ge=1, le=20000, alias="MATERIAL_PDF_MAX_PAGES")
+    material_gc_enabled: bool = Field(default=False, alias="MATERIAL_GC_ENABLED")
+    material_gc_interval_seconds: float = Field(default=600.0, ge=30.0, le=86400.0, alias="MATERIAL_GC_INTERVAL_SECONDS")
+    material_gc_batch_limit: int = Field(default=100, ge=1, le=1000, alias="MATERIAL_GC_BATCH_LIMIT")
+    material_default_retention_seconds: int = Field(default=604800, ge=0, le=31536000, alias="MATERIAL_DEFAULT_RETENTION_SECONDS")
+
+    @model_validator(mode="after")
+    def _validate_material_data_plane_bounds(self) -> "Settings":
+        if self.material_task_heartbeat_seconds * 3.0 > float(self.material_task_lease_seconds):
+            raise ValueError("material_task_heartbeat_seconds * 3 must not exceed material_task_lease_seconds")
+        if self.material_inline_prefetch_budget_bytes > self.material_prefetch_max_total_bytes:
+            raise ValueError("material_inline_prefetch_budget_bytes must not exceed material_prefetch_max_total_bytes")
+        return self
 
     # Relay 3.1 Stateful Cache pre-dispatch budget. These calls are resource
     # preparation only; model inference remains governed by the normal upstream

@@ -60,48 +60,86 @@ class RelayWorker:
         log_info(logger,'workbook_configuration_loaded',role='worker',**configuration.report)
         self.repo = RelayV2Repository(self.backend, settings)
         self.storage = StorageRegistry(SupabaseObjectStorage(self.backend, settings))
-        self.materials = MaterialResolver(self.repo, self.storage, settings)
-        self.fallback_storage = FallbackObjectStorage(self.repo, self.storage, settings)
-        self.file_adapters = ProviderFileRegistry()
-        self.bindings = MaterialBinder(self.repo, self.fallback_storage, self.file_adapters)
         self.control_plane = configuration.plane
-        self.providers = ProviderRegistry(settings)
-        self.cache_resources = CacheResourceRegistry()
-        self.connection_assembly = register_protocol_adapters(settings=settings, control_plane=self.control_plane,
-            providers=self.providers, materials=self.materials, repo=self.repo, file_adapters=self.file_adapters,
-            cache_resources=self.cache_resources, storage=self.storage,retained_control_planes=configuration.retained)
-        self.route_catalog = RouteCatalog.from_settings(settings, control_plane=self.control_plane)
-        self.config_snapshot = get_active_config_snapshot(settings, control_plane=self.control_plane, catalog=self.route_catalog)
-        verify_node_snapshot_compatibility(self.config_snapshot)
-        self.route_resolver = RouteResolver(
-            settings=settings,
-            config_snapshot=self.config_snapshot,
-            providers=self.providers,
-            provider_files=self.file_adapters,
-        )
-        self.route_resolver.validate_catalog()
-        self.cache_orchestrator = CacheMaterializer(
-            self.repo, resource_registry=self.cache_resources
-        )
-        self.runtime = RelayRuntimeEngine(
-            self.repo, self.storage, self.providers, self.materials, self.bindings, settings,
-            cache_orchestrator=self.cache_orchestrator,
-        )
-        self.errors = RawErrorRecorder(self.repo, self.storage, settings)
-        self.queue = QueueScheduler(self.runtime, self.errors, self.repo, settings)
-        self.worker_id = f"{settings.deployment_id}:{socket.gethostname()}-{os.getpid()}-{str(uuid4())[:8]}"
         self.worker_role = str(getattr(settings, "worker_role", "all") or "all").strip().lower()
         if self.worker_role not in {"all", "inference", "material"}:
             self.worker_role = "all"
+        self.worker_id = f"{settings.deployment_id}:{socket.gethostname()}-{os.getpid()}-{str(uuid4())[:8]}"
+
+        self.materials = None
+        self.fallback_storage = None
+        self.file_adapters = None
+        self.bindings = None
+        self.providers = None
+        self.cache_resources = None
+        self.connection_assembly = None
+        self.route_catalog = None
+        self.config_snapshot = None
+        self.route_resolver = None
+        self.cache_orchestrator = None
+        self.runtime = None
+        self.errors = None
+        self.queue = None
+
+        if self.worker_role in {"all", "inference"}:
+            self.materials = MaterialResolver(self.repo, self.storage, settings)
+            self.fallback_storage = FallbackObjectStorage(self.repo, self.storage, settings)
+            self.file_adapters = ProviderFileRegistry()
+            self.bindings = MaterialBinder(self.repo, self.fallback_storage, self.file_adapters)
+            self.providers = ProviderRegistry(settings)
+            self.cache_resources = CacheResourceRegistry()
+            self.connection_assembly = register_protocol_adapters(
+                settings=settings,
+                control_plane=self.control_plane,
+                providers=self.providers,
+                materials=self.materials,
+                repo=self.repo,
+                file_adapters=self.file_adapters,
+                cache_resources=self.cache_resources,
+                storage=self.storage,
+                retained_control_planes=configuration.retained,
+            )
+            self.route_catalog = RouteCatalog.from_settings(settings, control_plane=self.control_plane)
+            self.config_snapshot = get_active_config_snapshot(
+                settings, control_plane=self.control_plane, catalog=self.route_catalog
+            )
+            verify_node_snapshot_compatibility(self.config_snapshot)
+            self.route_resolver = RouteResolver(
+                settings=settings,
+                config_snapshot=self.config_snapshot,
+                providers=self.providers,
+                provider_files=self.file_adapters,
+            )
+            self.route_resolver.validate_catalog()
+            self.cache_orchestrator = CacheMaterializer(
+                self.repo, resource_registry=self.cache_resources
+            )
+            self.runtime = RelayRuntimeEngine(
+                self.repo,
+                self.storage,
+                self.providers,
+                self.materials,
+                self.bindings,
+                settings,
+                cache_orchestrator=self.cache_orchestrator,
+            )
+            self.errors = RawErrorRecorder(self.repo, self.storage, settings)
+            self.queue = QueueScheduler(self.runtime, self.errors, self.repo, settings)
+
         self.material_cpu_pool = None
         self.material_runner = None
+        self.material_service = None
         if self.worker_role in {"all", "material"}:
+            from app.materials.data_plane.service import MaterialDataPlaneService
             from app.materials.data_plane.task_runner import MaterialCpuPool, MaterialTaskRunner
 
             self.material_cpu_pool = MaterialCpuPool(settings)
             self.material_runner = MaterialTaskRunner(
                 self.repo, self.storage, settings, cpu_pool=self.material_cpu_pool
             )
+            self.material_service = MaterialDataPlaneService(self.repo, self.storage, settings)
+            self.material_service.cpu_pool = self.material_cpu_pool
+            self.material_service.runner = self.material_runner
         self._material_active_count = 0
         self._material_wake_event = asyncio.Event()
         self._legacy = None
@@ -118,6 +156,8 @@ class RelayWorker:
         self._control_server: uvicorn.Server | None = None
         self._last_anchor_reap_monotonic: float | None = None
         self._anchor_reap_schema_warned = False
+        self._last_material_gc_monotonic: float | None = None
+        self._material_gc_schema_warned = False
         self._warm_session_cache_until: float = 0.0
         self._warm_session_cached_active: bool = False
         self._warm_hold_logged: bool = False
@@ -205,8 +245,8 @@ class RelayWorker:
                 "material_execution_pools": sorted(settings.worker_material_pool_set),
                 "state": self.lifecycle_state,
                 "follow_api": self._follow_api_enabled,
-                "route_revision": self.route_catalog.revision,
-                "route_catalog_hash": self.route_catalog.catalog_hash,
+                "route_revision": self.route_catalog.revision if self.route_catalog is not None else None,
+                "route_catalog_hash": self.route_catalog.catalog_hash if self.route_catalog is not None else None,
                 "control_plane_revision": self.control_plane.revision,
                 "control_plane_status": self.control_plane.status,
                 "control_plane_hash": self.control_plane.control_plane_hash,
@@ -265,11 +305,14 @@ class RelayWorker:
         await server.serve()
 
     async def close(self) -> None:
-        if self.material_cpu_pool is not None:
+        if self.material_service is not None:
+            await self.material_service.shutdown()
+        elif self.material_cpu_pool is not None:
             await self.material_cpu_pool.shutdown(wait=False)
         if self._legacy is not None:
             await self._legacy.close()
-        await self.connection_assembly.close()
+        if self.connection_assembly is not None:
+            await self.connection_assembly.close()
         await self.backend.close()
 
     async def _run_inference_loop(self) -> None:
@@ -343,6 +386,8 @@ class RelayWorker:
         slot_worker_id = f"{self.worker_id}:mat:{slot_idx}"
         while not self.stop_requested.is_set():
             try:
+                # Clear wake event before claiming so a wake arriving during DB I/O is never dropped.
+                self._material_wake_event.clear()
                 task = await self.repo.claim_material_task_v1(
                     worker_id=slot_worker_id,
                     execution_pools=pools,
@@ -351,15 +396,37 @@ class RelayWorker:
                 if not task:
                     if self.material_cpu_pool is not None:
                         await self.material_cpu_pool.maybe_reap_idle()
+                    if slot_idx == 0:
+                        await self._maybe_reap_material_artifacts()
                     if self._follow_api_enabled and time.monotonic() >= self._active_until:
                         if await self._has_unfinished_pool_job():
                             with suppress(asyncio.TimeoutError):
                                 await asyncio.wait_for(self.stop_requested.wait(), timeout=settings.worker_poll_seconds)
                             continue
-                        if self.worker_role == "material":
+                        if self.worker_role == "material" and slot_idx == 0:
                             await self._wait_quiescent()
                             continue
-                    self._material_wake_event.clear()
+                        if (self.worker_role == "material" and slot_idx > 0) or (
+                            self._quiescent and not self._busy and self._material_active_count == 0
+                        ):
+                            # Non-owner slots (material slot>0 or co-hosted WORKER_ROLE=all)
+                            # suspend without clearing _wake_requested so serverless can sleep
+                            # and no wake signal is lost between sibling slots.
+                            wake_wait = asyncio.create_task(self._wake_requested.wait())
+                            mat_wait = asyncio.create_task(self._material_wake_event.wait())
+                            stop_wait = asyncio.create_task(self.stop_requested.wait())
+                            try:
+                                _done, pending = await asyncio.wait(
+                                    {wake_wait, mat_wait, stop_wait},
+                                    return_when=asyncio.FIRST_COMPLETED,
+                                )
+                                for t in pending:
+                                    t.cancel()
+                                if pending:
+                                    await asyncio.gather(*pending, return_exceptions=True)
+                            except Exception:
+                                pass
+                            continue
                     wake_wait = asyncio.create_task(self._material_wake_event.wait())
                     stop_wait = asyncio.create_task(self.stop_requested.wait())
                     try:
@@ -378,6 +445,8 @@ class RelayWorker:
 
                 self._material_active_count += 1
                 self._quiescent = False
+                # Wake sibling slots so queued tasks can fan out immediately up to concurrency.
+                self._material_wake_event.set()
                 try:
                     await self.material_runner.run_claimed_task(task, worker_id=slot_worker_id)
                 except asyncio.CancelledError:
@@ -437,15 +506,15 @@ class RelayWorker:
             deployment_id=settings.deployment_id,
             execution_pools=sorted(settings.worker_pool_set),
             material_execution_pools=sorted(settings.worker_material_pool_set),
-            route_revision=self.route_catalog.revision,
-            route_catalog_hash=self.route_catalog.catalog_hash,
+            route_revision=self.route_catalog.revision if self.route_catalog is not None else None,
+            route_catalog_hash=self.route_catalog.catalog_hash if self.route_catalog is not None else None,
             control_plane_revision=self.control_plane.revision,
             control_plane_status=self.control_plane.status,
             control_plane_hash=self.control_plane.control_plane_hash,
-            route_providers=self.route_catalog.providers(),
+            route_providers=self.route_catalog.providers() if self.route_catalog is not None else [],
             connection_policy=settings.connection_availability_mode,
-            configured_connections=self.providers.registered_connections(),
-            configured_file_connections=self.file_adapters.registered_connections(),
+            configured_connections=self.providers.registered_connections() if self.providers is not None else [],
+            configured_file_connections=self.file_adapters.registered_connections() if self.file_adapters is not None else [],
             follow_api=self._follow_api_enabled,
             api_activity_grace_seconds=settings.worker_api_activity_grace_seconds,
         )
@@ -612,6 +681,38 @@ class RelayWorker:
                 "worker_resumed",
                 worker_id=self.worker_id,
                 reason="api_activity",
+            )
+
+    async def _maybe_reap_material_artifacts(self) -> None:
+        if not bool(getattr(settings, "material_gc_enabled", False)) or self.material_service is None:
+            return
+        now = time.monotonic()
+        interval = float(getattr(settings, "material_gc_interval_seconds", 600.0) or 600.0)
+        if self._last_material_gc_monotonic is not None and (now - self._last_material_gc_monotonic) < interval:
+            return
+        self._last_material_gc_monotonic = now
+        try:
+            await self.material_service.reap_expired_material_artifacts(
+                batch_limit=int(getattr(settings, "material_gc_batch_limit", 100) or 100),
+            )
+        except Exception as exc:
+            body_text = str(getattr(exc, "body", "") or str(exc))
+            if ("mark_expired_materials_retiring_v1" in body_text or "PGRST202" in body_text) and not self._material_gc_schema_warned:
+                self._material_gc_schema_warned = True
+                log_warning(
+                    logger,
+                    "material_gc_rpc_unavailable",
+                    worker_id=self.worker_id,
+                    migration="sql/025_material_queue_and_lifecycle_closure.sql",
+                    exception_type=type(exc).__name__,
+                )
+                return
+            log_warning(
+                logger,
+                "material_gc_reap_failed",
+                worker_id=self.worker_id,
+                exception_type=type(exc).__name__,
+                error_message=str(exc),
             )
 
     async def _maybe_reap_continuation_anchors(self) -> None:

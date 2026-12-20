@@ -10,6 +10,8 @@ from matplotlib.figure import Figure
 from matplotlib.font_manager import FontProperties, fontManager
 
 
+from pathlib import Path
+
 _CJK_FONT_CANDIDATES = (
     "WenQuanYi Micro Hei",
     "WenQuanYi Zen Hei",
@@ -21,6 +23,12 @@ _CJK_FONT_CANDIDATES = (
     "PingFang SC",
     "STHeiti",
     "DejaVu Sans",
+)
+_CJK_FONT_FILES = (
+    "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+    "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/opentype/noto/NotoSansSC-Regular.otf",
 )
 
 _CACHED_FONT_PROP: FontProperties | None = None
@@ -51,7 +59,15 @@ def resolve_chart_font_properties() -> tuple[FontProperties, bool]:
                 chosen = name
                 is_cjk = True
                 break
-    prop = FontProperties(family=chosen or "DejaVu Sans")
+    prop: FontProperties | None = None
+    if not is_cjk:
+        for font_path in _CJK_FONT_FILES:
+            if Path(font_path).is_file():
+                prop = FontProperties(fname=font_path)
+                is_cjk = True
+                break
+    if prop is None:
+        prop = FontProperties(family=chosen or "DejaVu Sans")
     _CACHED_FONT_PROP = prop
     _CACHED_IS_CJK = is_cjk
     return prop, is_cjk
@@ -83,11 +99,17 @@ def _finite_or_default(value: Any, *, default: float = 0.0) -> float:
 
 def _format_categories(cats: list[str], count: int) -> list[str]:
     out: list[str] = []
+    seen: dict[str, int] = {}
     for i in range(count):
         raw = str(cats[i]).strip() if i < len(cats) else str(i + 1)
         if len(raw) > 20:
             raw = raw[:19] + "…"
-        out.append(raw or str(i + 1))
+        label = raw or str(i + 1)
+        prev = seen.get(label, 0)
+        seen[label] = prev + 1
+        if prev > 0:
+            label = f"{label} ({prev + 1})"
+        out.append(label)
     return out
 
 

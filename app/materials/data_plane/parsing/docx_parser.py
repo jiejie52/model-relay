@@ -20,6 +20,7 @@ from app.materials.data_plane.parsing.chart_renderer import (
 )
 from app.materials.data_plane.parsing.integrity import (
     DEFAULT_MAX_UNCOMPRESSED_BYTES,
+    MAX_ZIP_ENTRY_BYTES,
     ParseValidationError,
     build_head_tail_previews,
     compute_ir_integrity,
@@ -91,8 +92,28 @@ def _iter_block_elements(container: etree._Element) -> list[etree._Element]:
     return out
 
 
-def _iter_paragraph_inline_elements(container: etree._Element, *, track_changes: dict[str, int]) -> list[etree._Element]:
-    """Walk paragraph children unwrapping <w:sdt>/<w:sdtContent> and accepting <w:ins> while skipping <w:del>."""
+def _iter_table_children(container: etree._Element, target_local: str) -> list[etree._Element]:
+    """Unwrap <w:sdt>/<w:sdtContent> and <w:ins> wrappers when walking table rows or cells."""
+    out: list[etree._Element] = []
+    for child in list(container):
+        ln = _local(child.tag)
+        if ln == "sdt":
+            sdt_content = child.find("w:sdtContent", NS)
+            out.extend(_iter_table_children(sdt_content if sdt_content is not None else child, target_local))
+        elif ln == "ins":
+            out.extend(_iter_table_children(child, target_local))
+        elif ln == target_local:
+            out.append(child)
+    return out
+
+
+def _iter_paragraph_inline_elements(
+    container: etree._Element,
+    *,
+    track_changes: dict[str, int],
+    include_deleted: bool = False,
+) -> list[etree._Element]:
+    """Walk paragraph children unwrapping <w:sdt>/<w:sdtContent> and accepting <w:ins>."""
     out: list[etree._Element] = []
     for child in list(container):
         ln = _local(child.tag)
@@ -102,13 +123,22 @@ def _iter_paragraph_inline_elements(container: etree._Element, *, track_changes:
                 _iter_paragraph_inline_elements(
                     sdt_content if sdt_content is not None else child,
                     track_changes=track_changes,
+                    include_deleted=include_deleted,
                 )
             )
         elif ln == "ins":
             track_changes["insertions"] += 1
-            out.extend(_iter_paragraph_inline_elements(child, track_changes=track_changes))
+            out.extend(
+                _iter_paragraph_inline_elements(
+                    child,
+                    track_changes=track_changes,
+                    include_deleted=include_deleted,
+                )
+            )
         elif ln == "del":
             track_changes["deletions"] += 1
+            if include_deleted:
+                out.append(child)
             continue
         else:
             out.append(child)
@@ -300,12 +330,20 @@ class _DocxIRParser:
         self.document_id = "doc_" + self.sha256[:16]
         raw_max_visuals = options.get("max_visuals_per_source")
         self.max_visuals = max(0, int(raw_max_visuals)) if raw_max_visuals is not None else 0
-        self.chart_dpi = max(72, min(int(options.get("chart_dpi") or 150), 300))
-        self.preview_max_chars = max(50, min(int(options.get("preview_max_chars") or 200), 1000))
-        self.max_zip_member_bytes = max(
+        self.chart_dpi = max(72, min(int(options.get("chart_dpi") or 120), 300))
+        raw_preview = options.get("preview_max_chars")
+        self.preview_max_chars = 2000 if raw_preview is None else max(0, min(int(raw_preview), 4000))
+        self.include_deleted_revisions = bool(options.get("include_deleted_revisions", False))
+        self.max_uncompressed_bytes = max(
             1024 * 1024,
             int(options.get("max_uncompressed_bytes") or DEFAULT_MAX_UNCOMPRESSED_BYTES),
         )
+        self.max_zip_member_bytes = min(MAX_ZIP_ENTRY_BYTES, self.max_uncompressed_bytes)
+        self._actual_uncompressed_bytes: list[int] = [0]
+        self._zip_member_map: dict[str, str] = {}
+        for info in zf.infolist():
+            norm_key = normalize_zip_part_name(info.filename or "").lower()
+            self._zip_member_map[norm_key] = info.filename
 
         self.rels_cache: dict[str, dict[str, dict[str, str]]] = {}
         self.xml_cache: dict[str, etree._Element] = {}
@@ -355,15 +393,22 @@ class _DocxIRParser:
         self.section_stack: list[str] = []
         self._load_auxiliary()
 
+    def _resolve_zip_member(self, part: str) -> str:
+        norm_part = normalize_zip_part_name(part)
+        return self._zip_member_map.get(norm_part.lower(), norm_part)
+
     def _xml(self, part: str) -> etree._Element | None:
         norm_part = normalize_zip_part_name(part)
         if norm_part in self.xml_cache:
             return self.xml_cache[norm_part]
+        actual_member = self._resolve_zip_member(norm_part)
         try:
             raw = read_zip_member_bounded(
                 self.zf,
-                norm_part,
+                actual_member,
                 max_bytes=self.max_zip_member_bytes,
+                running_total=self._actual_uncompressed_bytes,
+                max_total_bytes=self.max_uncompressed_bytes,
             )
             root = _safe_xml(raw, error_sink=self.warnings, part=norm_part)
         except KeyError:
@@ -380,8 +425,10 @@ class _DocxIRParser:
         try:
             raw = read_zip_member_bounded(
                 self.zf,
-                rp,
+                self._resolve_zip_member(rp),
                 max_bytes=self.max_zip_member_bytes,
+                running_total=self._actual_uncompressed_bytes,
+                max_total_bytes=self.max_uncompressed_bytes,
             )
             root = _safe_xml(raw, error_sink=self.warnings, part=rp)
         except KeyError:
@@ -549,8 +596,10 @@ class _DocxIRParser:
         try:
             blob = read_zip_member_bounded(
                 self.zf,
-                target,
+                self._resolve_zip_member(target),
                 max_bytes=self.max_zip_member_bytes,
+                running_total=self._actual_uncompressed_bytes,
+                max_total_bytes=self.max_uncompressed_bytes,
             )
         except KeyError:
             self.warnings.append({"code": "IMAGE_PART_MISSING", "block_id": block_id, "message": f"Missing image part {target}"})
@@ -774,8 +823,17 @@ class _DocxIRParser:
             else:
                 segments.append({"type": "text", "text": f"[{sid}]"})
 
-        for child in _iter_paragraph_inline_elements(p, track_changes=self.track_changes):
+        for child in _iter_paragraph_inline_elements(
+            p,
+            track_changes=self.track_changes,
+            include_deleted=self.include_deleted_revisions,
+        ):
             ln = _local(child.tag)
+            if ln == "del":
+                del_text = "".join(node.text for node in child.iter() if node.tag in {W + "delText", W + "t", M + "t"} and node.text)
+                if del_text:
+                    add_text(f"[DEL: {del_text}]")
+                continue
             if ln == "bookmarkStart":
                 raw_id = child.get(W + "id") or ""
                 name = child.get(W + "name") or ""
@@ -907,10 +965,10 @@ class _DocxIRParser:
         rows: list[list[str]] = []
         cells: list[dict[str, Any]] = []
         max_grid_col = 0
-        for ri, tr in enumerate(tbl.findall("./w:tr", NS)):
+        for ri, tr in enumerate(_iter_table_children(tbl, "tr")):
             row: list[str] = []
             grid_c = 0
-            for ci, tc in enumerate(tr.findall("./w:tc", NS)):
+            for ci, tc in enumerate(_iter_table_children(tr, "tc")):
                 paras: list[str] = []
                 for el in _iter_block_elements(tc):
                     if _local(el.tag) == "p":
@@ -1235,6 +1293,8 @@ class _DocxIRParser:
                 outline.append(
                     {
                         "section_id": active_section_id,
+                        "block_id": str(b.get("block_id") or ""),
+                        "source_ref": str(b.get("block_id") or ""),
                         "title": heading_title[:180],
                         "level": b.get("heading_level"),
                         "start_unit_index": len(units),

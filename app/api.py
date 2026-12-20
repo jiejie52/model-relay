@@ -292,13 +292,15 @@ async def _redacted_validation_exception_handler(request: Request, exc: RequestV
 async def relay_http_logging(request: Request, call_next):
     start_ms = now_ms()
     wake_notifier = getattr(app.state, "worker_wake_notifier", None)
-    data_plane = getattr(app.state, "material_data_plane", None)
-    is_data_plane_path = request.url.path.startswith("/v2/materials")
+    is_read_only_data_plane = (
+        request.url.path.startswith("/v2/materials") and request.method in {"GET", "HEAD"}
+    )
     should_wake_worker = settings.worker_follow_api_enabled
-    if should_wake_worker and wake_notifier is not None and not is_data_plane_path:
+    # Material worker wake is triggered precisely at async task enqueue sites inside
+    # MaterialDataPlaneService. Here we avoid waking the inference worker on read-only
+    # material manifest/task polling while keeping non-GET material ingress visible.
+    if should_wake_worker and wake_notifier is not None and not is_read_only_data_plane:
         wake_notifier.notify(reason="api-request-start")
-    elif is_data_plane_path and data_plane is not None and settings.effective_material_worker_wake_url:
-        asyncio.create_task(data_plane.wake_material_worker(reason="api-material-request-start"))
     try:
         response = await call_next(request)
     except Exception as exc:
@@ -329,10 +331,8 @@ async def relay_http_logging(request: Request, call_next):
     # A long API request may outlive the Worker's short active grace window. A
     # second debounced signal after completion closes the enqueue/wake race without
     # adding latency to the caller-facing response path.
-    if should_wake_worker and wake_notifier is not None and not is_data_plane_path:
+    if should_wake_worker and wake_notifier is not None and not is_read_only_data_plane:
         wake_notifier.notify(reason="api-request-complete")
-    elif is_data_plane_path and data_plane is not None and settings.effective_material_worker_wake_url:
-        asyncio.create_task(data_plane.wake_material_worker(reason="api-material-request-complete"))
     return response
 
 

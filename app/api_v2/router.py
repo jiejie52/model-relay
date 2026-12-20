@@ -898,10 +898,12 @@ async def scan_materials(
             tenant_id=tenant_id,
             conversation_hash=conversation_hash,
             material_ids=body.material_ids,
+            rules=[r.model_dump() for r in body.rules] if body.rules else None,
             patterns=body.patterns,
             case_sensitive=body.case_sensitive,
             max_matches=body.max_matches,
             context_chars=body.context_chars,
+            excerpt_radius=body.excerpt_radius,
         )
     except ParseValidationError as exc:
         raise HTTPException(
@@ -971,8 +973,12 @@ async def slice_material(
             unit_ids=body.unit_ids,
             section_ids=body.section_ids,
             source_refs=body.source_refs,
+            object_types=body.object_types,
+            char_ranges=[r.model_dump() for r in body.char_ranges] if body.char_ranges else None,
             start_unit_index=body.start_unit_index,
             end_unit_index=body.end_unit_index,
+            context_radius_units=body.context_radius_units,
+            max_total_chars=body.max_total_chars,
             max_bytes=body.max_bytes,
             truncate=body.truncate,
         )

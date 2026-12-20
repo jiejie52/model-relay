@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass, field
+from datetime import timedelta
 import hashlib
 import json
 import logging
@@ -323,7 +324,10 @@ class MaterializerEngine:
         output_mode = normalized["output_mode"]
         dedup_visuals = bool(normalized["deduplicate_visuals_within_part"])
         backend = self.storage.get(self.settings.default_storage_id)
-        now_iso = utcnow().isoformat()
+        now_dt = utcnow()
+        now_iso = now_dt.isoformat()
+        retention_secs = int(getattr(self.settings, "material_default_retention_seconds", 0) or 0)
+        expires_at_iso = (now_dt + timedelta(seconds=retention_secs)).isoformat() if retention_secs > 0 else None
 
         accounting = _MaterializeAccounting()
         materialized_parts: list[dict[str, Any]] = []
@@ -461,6 +465,7 @@ class MaterializerEngine:
                     "ordinal": p_idx,
                     "metadata": mat_meta,
                     "created_at": now_iso,
+                    **({"expires_at": expires_at_iso} if expires_at_iso else {}),
                 }
             )
             await self.repo.upsert_material_fallback(
@@ -692,7 +697,13 @@ class MaterializerEngine:
                 accounting.selected_unit_chars += len(raw_txt)
                 safe_txt = neutralize_closing_tag(raw_txt, wrap_tag)
                 if unit_tag:
-                    u_attrs = {"ref": sref, **(unit_attr_overrides.get(sref) or {})}
+                    src_filename = str(src_row.get("filename") or "")
+                    override_attrs = (
+                        unit_attr_overrides.get(f"{src_filename}#{sref}")
+                        if src_filename and sref
+                        else None
+                    ) or unit_attr_overrides.get(sref) or {}
+                    u_attrs = {"ref": sref, **override_attrs}
                     safe_txt = f"{format_open_tag(unit_tag, u_attrs)}\n{neutralize_closing_tag(safe_txt, unit_tag)}\n{format_close_tag(unit_tag)}"
 
                 tb = len(safe_txt.encode("utf-8"))

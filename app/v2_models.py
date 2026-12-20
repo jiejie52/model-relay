@@ -301,18 +301,46 @@ class MaterialResponse(BaseModel):
 class MaterialMaterializeRequest(BaseModel):
     tenant_id: str | None = Field(default=None, max_length=200)
     conversation_hash: str | None = Field(default=None, max_length=256)
-    execution_mode: ExecutionMode = "sync"
+    execution_mode: ParseExecution = "auto"
     recipe: dict[str, Any]
+
+
+class MaterialScanRule(BaseModel):
+    rule_id: str = Field(min_length=1, max_length=120)
+    pattern: str = Field(min_length=1, max_length=500)
+    mode: Literal["regex", "literal"] = "regex"
+    flags: list[Literal["IGNORECASE", "MULTILINE"]] = Field(default_factory=list)
+    target_object_types: list[str] | None = None
+    max_hits_per_rule: int = Field(default=20, ge=1, le=200)
 
 
 class MaterialScanRequest(BaseModel):
     tenant_id: str | None = Field(default=None, max_length=200)
     conversation_hash: str | None = Field(default=None, max_length=256)
     material_ids: list[str] = Field(min_length=1, max_length=32)
-    patterns: list[str] = Field(min_length=1, max_length=16)
+    rules: list[MaterialScanRule] | None = Field(default=None, min_length=1, max_length=50)
+    patterns: list[str] | None = Field(default=None, min_length=1, max_length=16)
     case_sensitive: bool = False
-    max_matches: int = Field(default=100, ge=1, le=200)
+    max_matches: int = Field(default=100, ge=1, le=500)
     context_chars: int = Field(default=80, ge=16, le=240)
+    excerpt_radius: int | None = Field(default=None, ge=16, le=120)
+
+    @model_validator(mode="after")
+    def _validate_scan_inputs(self) -> "MaterialScanRequest":
+        if bool(self.rules) == bool(self.patterns):
+            raise ValueError("exactly one of rules or patterns is required")
+        return self
+
+
+class MaterialSliceCharRange(BaseModel):
+    start: int = Field(ge=0)
+    end: int = Field(gt=0)
+
+    @model_validator(mode="after")
+    def _validate_range(self) -> "MaterialSliceCharRange":
+        if self.end <= self.start:
+            raise ValueError("char_range.end must be greater than start")
+        return self
 
 
 class MaterialSliceRequest(BaseModel):
@@ -321,7 +349,11 @@ class MaterialSliceRequest(BaseModel):
     unit_ids: list[str] | None = None
     section_ids: list[str] | None = None
     source_refs: list[str] | None = None
+    object_types: list[str] | None = None
+    char_ranges: list[MaterialSliceCharRange] | None = None
     start_unit_index: int | None = Field(default=None, ge=0)
     end_unit_index: int | None = Field(default=None, ge=0)
+    context_radius_units: int = Field(default=0, ge=0, le=3)
+    max_total_chars: int | None = Field(default=None, ge=1)
     max_bytes: int | None = Field(default=None, ge=1024)
     truncate: bool = False
