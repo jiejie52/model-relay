@@ -18,6 +18,9 @@ def extend_gemini_supplies(contracts, profiles, offerings, settings):
     extended_profiles.append(ProtocolProfileSpec(
         profile_id=chat_profile_id, revision="relay-protocol-profile/gemini-chat/6.6.0",
         protocol="chat_completions",
+        supports_composite_multimodal_sequence=True,
+        supported_material_placement_versions=("material-placement/2", "material-placement/3"),
+        composite_interleaved_part_kinds=("text", "image"),
         cache={
             "supported_mechanisms": ["implicit_prefix"], "usage_mapping": "openai_compatible",
             "affinity_header": "X-Aihubmix-Session-Id", "composite_mode": "implicit_only",

@@ -11,6 +11,10 @@ class ObjectLocation:
     key: str
 
 
+class ObjectIntegrityError(RuntimeError):
+    """Raised when an object read from storage does not match its expected SHA-256."""
+
+
 class ObjectStorage(Protocol):
     storage_id: str
 
@@ -23,6 +27,9 @@ class ObjectStorage(Protocol):
         ...
 
     async def get_bytes(self, location: ObjectLocation) -> bytes:
+        ...
+
+    async def read_verified_bytes(self, location: ObjectLocation, expected_sha256: str) -> bytes:
         ...
 
     async def get_stream(self, location: ObjectLocation) -> AsyncIterator[bytes]:

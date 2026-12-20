@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import posixpath
+from typing import Any
 import zipfile
 
 
@@ -20,6 +21,7 @@ class ZipIntegrityError(ParseValidationError):
 
 MAX_ZIP_ENTRIES = 6000
 MAX_ZIP_ENTRY_BYTES = 30 * 1024 * 1024
+DEFAULT_MAX_UNCOMPRESSED_BYTES = 120 * 1024 * 1024
 
 
 def _is_unsafe_zip_member(name: str) -> bool:
@@ -28,7 +30,6 @@ def _is_unsafe_zip_member(name: str) -> bool:
     normalized = name.replace("\\", "/")
     if normalized.startswith("/") or normalized.startswith("../") or normalized == "..":
         return True
-    # Windows drive letter check (e.g. C:/...)
     if len(normalized) >= 2 and normalized[1] == ":" and normalized[0].isalpha():
         return True
     cleaned = posixpath.normpath(normalized)
@@ -37,11 +38,15 @@ def _is_unsafe_zip_member(name: str) -> bool:
     return False
 
 
+def _canonical_zip_member_key(name: str) -> str:
+    return posixpath.normpath(name.replace("\\", "/")).lower()
+
+
 def validate_docx_archive(
     zf: zipfile.ZipFile,
     *,
     max_ratio: float = 100.0,
-    max_uncompressed_bytes: int = 256 * 1024 * 1024,
+    max_uncompressed_bytes: int = DEFAULT_MAX_UNCOMPRESSED_BYTES,
     max_entries: int = MAX_ZIP_ENTRIES,
     max_entry_bytes: int = MAX_ZIP_ENTRY_BYTES,
 ) -> None:
@@ -50,7 +55,8 @@ def validate_docx_archive(
     if len(infos) > max_entries:
         raise ZipIntegrityError("DOCX_MALFORMED_ARCHIVE", f"DOCX archive contains too many entries ({len(infos)})")
 
-    seen_names: set[str] = set()
+    seen_exact: set[str] = set()
+    seen_canonical: set[str] = set()
     total_uncompressed = 0
     total_compressed = 0
 
@@ -58,9 +64,11 @@ def validate_docx_archive(
         name = info.filename or ""
         if _is_unsafe_zip_member(name):
             raise ZipIntegrityError("DOCX_PATH_TRAVERSAL", "DOCX archive contains an unsafe entry path")
-        if name in seen_names:
+        canon = _canonical_zip_member_key(name)
+        if name in seen_exact or canon in seen_canonical:
             raise ZipIntegrityError("DOCX_DUPLICATE_ZIP_ENTRY", "DOCX archive contains duplicate entry names")
-        seen_names.add(name)
+        seen_exact.add(name)
+        seen_canonical.add(canon)
 
         if info.flag_bits & 0x1:
             raise ZipIntegrityError("DOCX_ENCRYPTED_ARCHIVE", "Encrypted DOCX archives are not supported")
@@ -87,5 +95,128 @@ def validate_docx_archive(
         if (float(total_uncompressed) / float(total_compressed)) > float(max_ratio):
             raise ZipIntegrityError("DOCX_ZIP_BOMB", "DOCX archive overall compression ratio exceeds safety threshold")
 
-    if "word/document.xml" not in seen_names:
+    if "word/document.xml" not in seen_canonical:
         raise ZipIntegrityError("DOCX_MALFORMED_ARCHIVE", "Missing required word/document.xml part")
+
+
+def read_zip_member_bounded(
+    zf: zipfile.ZipFile,
+    name: str,
+    *,
+    max_bytes: int = MAX_ZIP_ENTRY_BYTES,
+) -> bytes:
+    """Read a zip entry while counting actual decompressed bytes to defeat forged zip headers."""
+    chunks: list[bytes] = []
+    total = 0
+    with zf.open(name, "r") as stream:
+        while True:
+            chunk = stream.read(256 * 1024)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise ZipIntegrityError("DOCX_ZIP_BOMB", f"Actual decompressed size of {name} exceeded {max_bytes} bytes")
+            chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def measure_ir_sequence(units: list[dict[str, Any]]) -> dict[str, int]:
+    """Mirror projection_delivery.measure() over canonical IR sequence units."""
+    visual_count = 0
+    text_chars = 0
+    chart_text_chars = 0
+    caption_chars = 0
+    semantic_label_chars = 0
+    for unit in units:
+        if unit.get("kind") == "visual":
+            visual_count += 1
+        vis = unit.get("visual") if isinstance(unit.get("visual"), dict) else None
+        if vis is not None:
+            caption_chars += len(str(vis.get("caption") or ""))
+            semantic_label_chars += len(str(vis.get("semantic_label") or ""))
+            if vis.get("kind") == "chart":
+                chart_text_chars += len(str(unit.get("text") or ""))
+            else:
+                text_chars += len(str(unit.get("text") or ""))
+        else:
+            text_chars += len(str(unit.get("text") or ""))
+    return {
+        "item_count": len(units),
+        "visual_count": visual_count,
+        "text_characters": text_chars,
+        "chart_text_characters": chart_text_chars,
+        "caption_characters": caption_chars,
+        "semantic_label_characters": semantic_label_chars,
+    }
+
+
+def compute_ir_integrity(
+    units: list[dict[str, Any]],
+    *,
+    completeness: dict[str, Any],
+    unavailable_objects: list[dict[str, Any]] | None = None,
+    omitted_item_count: int = 0,
+    projection_truncated: bool = False,
+    truncation_reasons: list[str] | None = None,
+    affected_objects: list[str] | None = None,
+) -> dict[str, Any]:
+    """Build projection_delivery-compatible integrity summary for parsed source manifests."""
+    if not isinstance(completeness, dict) or not completeness:
+        raise ParseValidationError("IR_COMPLETENESS_UNKNOWN", "Parser completeness metadata is required", status_code=500)
+    measured = measure_ir_sequence(units)
+    unavailable = list(unavailable_objects or ())
+    is_partial = bool(unavailable or omitted_item_count > 0 or projection_truncated)
+    return {
+        "schema_version": "docx-projection-integrity/1.0",
+        "source_layer": "Document IR ir-sequence",
+        "status": "partial" if is_partial else "complete",
+        "projection_truncated": bool(projection_truncated),
+        "original": measured,
+        "retained": measured,
+        "source_item_count": measured["item_count"] + max(0, int(omitted_item_count)),
+        "retained_item_count": measured["item_count"],
+        "omitted_item_count": max(0, int(omitted_item_count)),
+        "affected_objects": list(affected_objects or ()),
+        "truncation_reasons": list(truncation_reasons or ()),
+        "unavailable_objects": unavailable,
+        "parser_completeness": completeness,
+        "model_consumption_status": "not_assessed",
+    }
+
+
+def build_head_tail_previews(
+    units: list[dict[str, Any]],
+    *,
+    preview_max_chars: int = 2000,
+) -> tuple[str, str]:
+    cap = max(0, min(int(preview_max_chars or 0), 4000))
+    if cap <= 0 or not units:
+        return "", ""
+    head_parts: list[str] = []
+    head_len = 0
+    for unit in units:
+        txt = str(unit.get("text") or "").strip()
+        if not txt:
+            continue
+        rem = cap - head_len
+        if rem <= 0:
+            break
+        piece = txt[:rem]
+        head_parts.append(piece)
+        head_len += len(piece) + 1
+    head_preview = "\n".join(head_parts)[:cap]
+
+    tail_parts: list[str] = []
+    tail_len = 0
+    for unit in reversed(units):
+        txt = str(unit.get("text") or "").strip()
+        if not txt:
+            continue
+        rem = cap - tail_len
+        if rem <= 0:
+            break
+        piece = txt[-rem:]
+        tail_parts.append(piece)
+        tail_len += len(piece) + 1
+    tail_preview = "\n".join(reversed(tail_parts))[-cap:]
+    return head_preview, tail_preview

@@ -140,6 +140,7 @@ class MaterialIngress:
         purpose: str = "inference_input",
         eligible_contracts: list[dict[str, Any]] | tuple[dict[str, Any], ...] | None = None,
         parse_mode: str = "none",
+        parse_execution: str = "none",
     ) -> dict[str, Any]:
         ingress_id = ingress_id or f"ing_{uuid4().hex}"
         ingress_started_ms = now_ms()
@@ -150,11 +151,13 @@ class MaterialIngress:
                 status_code=422,
                 ingress_id=ingress_id,
             )
-        is_structured_source = normalized_parse_mode == "structured_ir" or purpose == "source_document"
-        if is_structured_source:
+        is_structured_source = purpose == "source_document"
+        if is_structured_source or (normalized_parse_mode == "structured_ir" and purpose == "archive"):
             route_binding = None
             target_connection_id = None
             eligible_contracts = None
+        if purpose == "source_document":
+            durability_policy = "relay_backed"
         resolved_connection_id = route_binding.connection_id if route_binding is not None else target_connection_id
         provider = route_binding.provider if route_binding is not None else None
         model = route_binding.model if route_binding is not None else None
@@ -480,12 +483,19 @@ class MaterialIngress:
                     "ordinal": ordinal,
                     "material_kind": "source_document" if is_structured_source else "atomic",
                     "parse_mode": normalized_parse_mode,
+                    "parse_execution": (parse_execution if normalized_parse_mode == "structured_ir" else "none"),
                     "parse_status": "queued" if normalized_parse_mode == "structured_ir" else "none",
                     "metadata": material_metadata,
                     "created_at": utcnow().isoformat(),
                 }
             )
         except Exception as exc:
+            from app.supabase import SupabaseError
+
+            if isinstance(exc, SupabaseError) and exc.status_code == 409:
+                reused = await self.repo.find_material_by_idempotency(tenant_id, idempotency_key)
+                if reused:
+                    return reused
             supabase_fields = supabase_failure_fields(exc)
             log_error(
                 logger,

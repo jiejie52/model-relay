@@ -233,6 +233,15 @@
         "fileData",
         "inlineData"
       ],
+      "supports_composite_multimodal_sequence": true,
+      "supported_material_placement_versions": [
+        "material-placement/2",
+        "material-placement/3"
+      ],
+      "composite_interleaved_part_kinds": [
+        "text",
+        "image"
+      ],
       "cache": {
         "supported_mechanisms": [
           "stateful_resource",
@@ -269,6 +278,15 @@
       "history_material_part_kinds": [
         "fileData",
         "inlineData"
+      ],
+      "supports_composite_multimodal_sequence": true,
+      "supported_material_placement_versions": [
+        "material-placement/2",
+        "material-placement/3"
+      ],
+      "composite_interleaved_part_kinds": [
+        "text",
+        "image"
       ],
       "continuation": {
         "anchor_class": "immutable_tree_anchor",

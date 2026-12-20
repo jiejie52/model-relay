@@ -277,6 +277,35 @@ async def _fallback_gather_fallbacks(repo: Any, material_ids: list[str]) -> dict
     return {mid: row for mid, row in zip(material_ids, rows) if row}
 
 
+_COMPOSITE_MODALITY_CONTENT_TYPES: dict[str, str] = {
+    "text": "text/plain",
+    "image": "image/png",
+    "audio": "audio/mpeg",
+    "video": "video/mp4",
+    "document": "application/pdf",
+}
+
+
+def _composite_visual_ids(material: dict[str, Any]) -> list[str]:
+    col = material.get("referenced_visual_material_ids")
+    if isinstance(col, list) and col:
+        return [str(x) for x in col if str(x)]
+    meta = material.get("metadata") if isinstance(material.get("metadata"), dict) else {}
+    dp = meta.get("_relay_material_data_plane") if isinstance(meta.get("_relay_material_data_plane"), dict) else {}
+    return [str(x) for x in (dp.get("visual_material_ids") or ()) if str(x)]
+
+
+def _composite_declared_modalities(material: dict[str, Any]) -> list[str]:
+    col = material.get("declared_modalities")
+    if isinstance(col, list) and col:
+        return [str(x).strip().lower() for x in col if str(x).strip()]
+    meta = material.get("metadata") if isinstance(material.get("metadata"), dict) else {}
+    dp = meta.get("_relay_material_data_plane") if isinstance(meta.get("_relay_material_data_plane"), dict) else {}
+    if isinstance(dp.get("declared_modalities"), list) and dp["declared_modalities"]:
+        return [str(x).strip().lower() for x in dp["declared_modalities"] if str(x).strip()]
+    return []
+
+
 async def prefetch_materials_for_validation(
     services: Any,
     *,
@@ -300,6 +329,31 @@ async def prefetch_materials_for_validation(
         else _fallback_gather_fallbacks(repo, unique_ids)
     )
     materials_map, fallbacks_map = await asyncio.gather(mat_coro, fb_coro)
+
+    # Prefetch referenced child visual rows & fallbacks for any composite material in the same snapshot.
+    child_ids: list[str] = []
+    for mid in unique_ids:
+        row = materials_map.get(mid)
+        if row and row.get("material_kind") == "multimodal_sequence":
+            for cid in _composite_visual_ids(row):
+                if cid not in materials_map:
+                    child_ids.append(cid)
+    child_ids = list(dict.fromkeys(child_ids))
+    if child_ids:
+        child_mat_coro = (
+            repo.get_materials_map(child_ids, tenant_id=tenant_id, conversation_hash=conversation_hash)
+            if hasattr(repo, "get_materials_map")
+            else _fallback_gather_materials(repo, child_ids, tenant_id, conversation_hash)
+        )
+        child_fb_coro = (
+            repo.get_material_fallbacks_map(child_ids)
+            if hasattr(repo, "get_material_fallbacks_map")
+            else _fallback_gather_fallbacks(repo, child_ids)
+        )
+        child_mats, child_fbs = await asyncio.gather(child_mat_coro, child_fb_coro)
+        materials_map.update(child_mats)
+        fallbacks_map.update(child_fbs)
+
     return MaterialValidationSnapshot(tenant_id, conversation_hash, materials_map, fallbacks_map)
 
 
@@ -323,12 +377,17 @@ async def _validate_materials_for_route(
             tenant_id=tenant_id,
             conversation_hash=conversation_hash,
         )
+    all_check_ids = list(dict.fromkeys(material_ids))
+    for mid in list(all_check_ids):
+        row = snapshot.materials_by_id.get(str(mid))
+        if row and row.get("material_kind") == "multimodal_sequence":
+            all_check_ids.extend(cid for cid in _composite_visual_ids(row) if cid not in all_check_ids)
     file_adapter = services.provider_files.maybe_get(route.connection_id)
     bindings_map: dict[str, dict[str, Any]] = {}
     if file_adapter is not None:
         bindings_map = await snapshot.bindings_for(
             repo,
-            material_ids,
+            all_check_ids,
             connection_id=route.connection_id,
             account_scope_hash=file_adapter.account_scope_hash,
         )
@@ -362,9 +421,9 @@ async def _validate_materials_for_route(
         mat_kind = str(material.get("material_kind") or "atomic")
         if mat_kind == "source_document" or mat_intent.get("purpose") == "source_document":
             raise ExecutionRequestError(
-                status_code=422,
+                status_code=409,
                 detail={
-                    "code": "SOURCE_DOCUMENT_NOT_DIRECTLY_INFERABLE",
+                    "code": "SOURCE_DOCUMENT_REQUIRES_MATERIALIZE",
                     "message": "source_document 材料不可直接用于模型推理，请先调用 /v2/materials/materialize 物化。",
                     "material_id": material_id,
                 },
@@ -393,8 +452,26 @@ async def _validate_materials_for_route(
                         "material_id": material_id,
                     },
                 )
-            dp_meta = mat_meta.get("_relay_material_data_plane") if isinstance(mat_meta.get("_relay_material_data_plane"), dict) else {}
-            vis_ids = [str(x) for x in (dp_meta.get("visual_material_ids") or ()) if str(x)]
+            vis_ids = _composite_visual_ids(material)
+            declared_mods = _composite_declared_modalities(material)
+            if not declared_mods:
+                raise ExecutionRequestError(
+                    status_code=422,
+                    detail={
+                        "code": "COMPOSITE_METADATA_INVALID",
+                        "message": "复合多模态材料缺少 declared_modalities 声明。",
+                        "material_id": material_id,
+                    },
+                )
+            if vis_ids and "image" not in declared_mods and "video" not in declared_mods:
+                raise ExecutionRequestError(
+                    status_code=422,
+                    detail={
+                        "code": "COMPOSITE_METADATA_INVALID",
+                        "message": "复合多模态材料包含视觉子引用但 declared_modalities 未声明视觉模态。",
+                        "material_id": material_id,
+                    },
+                )
             total_composite_visuals += len(vis_ids)
             if total_composite_visuals > max_total_visuals:
                 raise ExecutionRequestError(
@@ -405,35 +482,77 @@ async def _validate_materials_for_route(
                         "material_id": material_id,
                     },
                 )
-            if vis_ids:
-                vis_ok, vis_mod, vis_allowed = _material_supported_by_contract("image/png", contract)
-                if not vis_ok:
+            for dmod in declared_mods:
+                probe_ct = _COMPOSITE_MODALITY_CONTENT_TYPES.get(dmod)
+                if not probe_ct:
+                    raise ExecutionRequestError(
+                        status_code=422,
+                        detail={
+                            "code": "COMPOSITE_METADATA_INVALID",
+                            "message": f"复合多模态材料声明了未知模态: {dmod}",
+                            "material_id": material_id,
+                        },
+                    )
+                mod_ok, mod_name, mod_allowed = _material_supported_by_contract(probe_ct, contract)
+                if not mod_ok:
                     raise ExecutionRequestError(
                         status_code=409,
                         detail=build_material_modality_error_detail(
                             model=route.model,
-                            content_type="image/png",
-                            modality=vis_mod,
-                            allowed_modalities=vis_allowed,
+                            content_type=probe_ct,
+                            modality=mod_name,
+                            allowed_modalities=mod_allowed,
                             filename=str(material.get("filename") or "") or None,
                             material_id=material_id,
                         ),
                     )
-            supported, modality, allowed_modalities = _material_supported_by_contract("text/plain", contract)
-            if not supported:
+            if not material.get("composite_object_id") or not snapshot.fallbacks_by_id.get(str(material_id)):
                 raise ExecutionRequestError(
                     status_code=409,
-                    detail=build_material_modality_error_detail(
-                        model=route.model,
-                        content_type="text/plain",
-                        modality=modality,
-                        allowed_modalities=allowed_modalities,
-                        filename=str(material.get("filename") or "") or None,
-                        material_id=material_id,
-                    ),
+                    detail={
+                        "code": "MATERIAL_UNREACHABLE_FOR_SCOPE",
+                        "message": "复合多模态材料本体未落盘或缺少可恢复对象副本。",
+                        "material_id": material_id,
+                        "recovery": "MATERIAL_REUPLOAD_REQUIRED",
+                    },
                 )
-            if material.get("composite_object_id") or snapshot.fallbacks_by_id.get(str(material_id)):
-                continue
+            from app.execution_plane.material_reachability import binding_reachable
+
+            supported_transports = contract.get("metadata", {}).get("material_transport", {}).get("supported_material_transports", [])
+            for cid in vis_ids:
+                crow = snapshot.materials_by_id.get(cid)
+                if not crow or crow.get("status") in {"failed", "deleted", "reupload_required", "receiving", "binding"}:
+                    raise ExecutionRequestError(
+                        status_code=409,
+                        detail={
+                            "code": "MATERIAL_NOT_USABLE",
+                            "message": "复合多模态引用的视觉子材料当前不可用或已失效。",
+                            "material_id": cid,
+                            "parent_material_id": material_id,
+                        },
+                    )
+                if file_adapter is not None:
+                    cbinding = bindings_map.get(cid)
+                    if binding_reachable(
+                        cbinding,
+                        connection_id=route.connection_id,
+                        account_scope_hash=file_adapter.account_scope_hash,
+                        transports=supported_transports,
+                    ):
+                        continue
+                if snapshot.fallbacks_by_id.get(cid):
+                    continue
+                raise ExecutionRequestError(
+                    status_code=409,
+                    detail={
+                        "code": "MATERIAL_UNREACHABLE_FOR_SCOPE",
+                        "message": "复合多模态引用的视觉子材料未绑定当前渠道且缺少可恢复副本。",
+                        "material_id": cid,
+                        "parent_material_id": material_id,
+                        "recovery": "MATERIAL_REUPLOAD_REQUIRED",
+                    },
+                )
+            continue
 
         supported, modality, allowed_modalities = _material_supported_by_contract(
             material.get("content_type"), contract

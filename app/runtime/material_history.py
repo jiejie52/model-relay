@@ -335,6 +335,8 @@ def verify_pre_seal_material_invariants(state):
         raise ProviderRequestError("CURRENT_TURN_MATERIAL_BINDING_MISMATCH", "Current bindings differ from the frozen placement")
     physical = state.provider_physical_plan or {}
     protocol = state.snapshot.get("effective_wire_protocol") or state.snapshot.get("protocol")
+    has_physical_wire = protocol in {"responses", "gemini_native", "gemini_interactions"}
+    current_parts: list = []
     if protocol == "responses":
         current = getattr(state, "_responses_current_user_item", None)
         current_parts = current.get("content") if isinstance(current, dict) else None
@@ -346,7 +348,7 @@ def verify_pre_seal_material_invariants(state):
             and physical.get("current_user_hash") == stable_hash(current)
             and physical.get("visible_history_hash") == stable_hash(state.history)
         )
-    else:
+    elif protocol in {"gemini_native", "gemini_interactions"}:
         from app.protocol_adapters.wire_projection.gemini_wire import project_history_contents, project_current_user_content
         current = project_current_user_content(
             state.snapshot,
@@ -362,26 +364,35 @@ def verify_pre_seal_material_invariants(state):
         else:
             full = physical.get("full_uncached_payload") or {}
             matches = full.get("contents") == project_history_contents(state.history) + [current]
+    else:
+        matches = True
     if not matches:
         raise ProviderRequestError("WIRE_HISTORY_DIGEST_MISMATCH", "Native history or current material placement changed")
     verified = placement["verified_history_occurrences"] if state.snapshot.get("model_history_visible") is not False else []
-    if placement.get("context_policy") in ("explicit", "session_materials_only"):
+    if placement.get("context_policy") in ("explicit", "session_materials_only") or placement.get("history_reuse_enabled") is False:
         verified = []
     pins = {(b["material_id"], b["binding_generation"], b.get("external_uri")) for b in state.historical_pinned_bindings}
     if any((o["material_id"], o["binding_generation"], o["binding"].get("external_uri")) not in pins for o in verified):
         raise ProviderRequestError("HISTORICAL_MATERIAL_UNPINNED", "Historical occurrence has no verified resource reference")
     explicit = set(placement["current_explicit_material_ids"])
+    sealed_parts = getattr(state, "sealed_ordered_parts", None) or ()
     occurrences = []
     for index, wrapped in enumerate(state.projected_material_occurrences):
         binding = wrapped["binding"]
         wire_idx = wrapped.get("wire_part_index", index)
         logical_parent = wrapped.get("logical_parent_material_id")
         origin_key = logical_parent or binding["material_id"]
+        if has_physical_wire:
+            part_digest = stable_hash(current_parts[wire_idx])
+        elif sealed_parts and wire_idx < len(sealed_parts):
+            part_digest = stable_hash(sealed_parts[wire_idx])
+        else:
+            part_digest = stable_hash({"material_id": binding["material_id"], "content_sha256": binding["content_sha256"]})
         occ_item = {**route_identity(state.session), "source_request_id": state.request_id,
             "material_id": binding["material_id"], "content_sha256": binding["content_sha256"],
             "binding_generation": binding["binding_generation"], "representation_kind": binding["representation"],
             "history_entry_index": placement["history_version"], "user_content_index": 2 * placement["history_version"],
-            "part_index": index, "part_digest": stable_hash(current_parts[wire_idx]),
+            "part_index": index, "part_digest": part_digest,
             "origin": "request_explicit" if origin_key in explicit else "session_manifest_auto",
             "binding": {k: v for k, v in binding.items() if k != "inline_data"}}
         if expansion is not None:

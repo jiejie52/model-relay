@@ -25,6 +25,12 @@ def qualify_supply_static(plane, settings, supply) -> dict:
     """Qualify an enabled supply purely from local credentials and compiled contracts."""
     spec = plane.connection(supply.connection_id)
     cap = plane.contract(supply.capability_contract_id)
+    prof = plane.protocol_profile(supply.protocol_profile_id)
+    from app.protocol_adapters.wire_projection.history_capabilities import validate_composite_capability
+    try:
+        validate_composite_capability(prof.canonical())
+    except ValueError as exc:
+        return {"status": "pending", "reason": f"composite_capability_invalid:{exc}"}
     secret = plane.credential(supply.connection_id, settings)
     if not secret:
         return {"status": "pending", "reason": "credential_missing"}

@@ -241,7 +241,13 @@ class MoonshotChatAdapter:
                         )
                     encoded = base64.b64encode(data).decode("ascii")
                     interleaved_parts.append({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{encoded}"}})
-                elif mime.startswith("text/") or binding.get("projection_object_id") or purpose == "file-extract":
+                elif (
+                    mime.startswith("text/")
+                    or binding.get("projection_object_id")
+                    or purpose == "file-extract"
+                    or purpose == "inline-text"
+                    or binding.get("representation") == "kimi_inline_text"
+                ):
                     if binding.get("projection_object_id"):
                         raw = await self.materials.read_bound_text(
                             binding,
@@ -251,6 +257,11 @@ class MoonshotChatAdapter:
                     elif purpose == "file-extract":
                         metadata = binding.get("metadata") if isinstance(binding.get("metadata"), dict) else {}
                         ext_oid = metadata.get("extraction_object_id")
+                        if not ext_oid:
+                            raise ProviderRequestError(
+                                "MATERIAL_BINDING_INVALID",
+                                f"Kimi extracted text object missing for {filename}",
+                            )
                         resolved = await self.materials.resolve_frozen(
                             {**binding, "object_id": ext_oid, "content_sha256": metadata.get("extraction_sha256")},
                             tenant_id=context.tenant_id,
@@ -267,7 +278,7 @@ class MoonshotChatAdapter:
                         )
                         raw = resolved.data or b""
                     begin, end = source_markers(material_id, filename, upgraded=normalization_active())
-                    interleaved_parts.append({"type": "text", "text": f"{begin}\n{raw.decode('utf-8', errors='replace')}\n{end}"})
+                    interleaved_parts.append({"type": "text", "text": f"{begin}\n{raw.decode('utf-8', errors='strict')}\n{end}"})
                 else:
                     raise ProviderRequestError(
                         "MATERIAL_REPRESENTATION_UNSUPPORTED",

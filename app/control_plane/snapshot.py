@@ -69,8 +69,13 @@ def get_active_config_snapshot(settings, *, control_plane=None, catalog=None):
         continuation_policies={k: v.canonical() for k, v in getattr(plane, "continuation_policies", {}).items()})
 
 def verify_node_snapshot_compatibility(snapshot, *, supported_protocols=SUPPORTED_PROTOCOLS):
+    from app.protocol_adapters.wire_projection.history_capabilities import validate_composite_capability
+
     enabled_profiles = {s.get("protocol_profile_id") for s in snapshot.supplies.values() if s.get("enabled", True)}
     unknown = {p.get("protocol") for key, p in snapshot.protocols.items()
                if key in enabled_profiles and p.get("protocol") not in supported_protocols}
     if unknown: raise ValueError("Node cannot execute snapshot protocols: " + ", ".join(sorted(map(str, unknown))))
+    for key, profile in snapshot.protocols.items():
+        if key in enabled_profiles:
+            validate_composite_capability(profile)
     return True

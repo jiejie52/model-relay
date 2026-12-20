@@ -61,10 +61,19 @@ def transport_user_parts(transport: dict[str, Any] | None) -> tuple[list[dict[st
     """Return user content part list and whether transport uses Responses layout."""
     if not isinstance(transport, dict):
         return [], False
-    if transport.get("kind") == "responses":
+    kind = transport.get("kind")
+    if kind == "responses":
         user_item = transport.get("user_item")
         content = user_item.get("content") if isinstance(user_item, dict) else None
         return (list(content) if isinstance(content, (list, tuple)) else []), True
+    if kind in {"claude_messages", "chat_completions", "moonshot_chat"}:
+        user_msg = transport.get("user_message")
+        content = user_msg.get("content") if isinstance(user_msg, dict) else None
+        if isinstance(content, (list, tuple)):
+            return list(content), False
+        if isinstance(content, str):
+            return [{"type": "text", "text": content}], False
+        return [], False
     user_content = transport.get("user_content")
     parts = user_content.get("parts") if isinstance(user_content, dict) else None
     return (list(parts) if isinstance(parts, (list, tuple)) else []), False
@@ -88,9 +97,10 @@ def is_material_part(
             return False
         if ptype in {"input_file", "input_image"}:
             return True
-        if ptype == "input_text" and not is_composite_turn:
-            # In material-placement/2 Responses layout, material items precede the trailing user prompt.
-            return index < max(0, total_parts - 1)
+        if ptype == "input_text":
+            if not is_composite_turn:
+                return index < max(0, total_parts - 1)
+            return index < max(0, total_parts - 1) and str(part.get("text") or "").startswith("[material ")
         return False
     return any(k in part for k in kinds)
 
@@ -123,6 +133,12 @@ def checked_history(history, kinds, transport_kind):
                     or not isinstance(u.get("content"), (list, tuple)) or not u["content"]
                     or any(not isinstance(p, dict) or not p for p in u["content"])
                     or not isinstance(m, (list, tuple))):
+                raise MaterialPlacementError("HISTORY_MATERIAL_OCCURRENCE_CORRUPTED")
+        elif actual_kind in {"claude_messages", "chat_completions", "moonshot_chat"}:
+            u = transport.get("user_message")
+            m = transport.get("assistant_message")
+            if (not isinstance(u, dict) or u.get("role") != "user"
+                    or not isinstance(m, dict) or m.get("role") != "assistant"):
                 raise MaterialPlacementError("HISTORY_MATERIAL_OCCURRENCE_CORRUPTED")
         else:
             for field, role in (("user_content", "user"), ("model_content", "model")):
@@ -219,7 +235,18 @@ def verify_placement(plan, *, session, history):
     if not isinstance(plan, dict) or plan.get("contract_version") not in SUPPORTED_PLACEMENT_CONTRACTS:
         raise MaterialPlacementError("MATERIAL_PLACEMENT_CONTRACT_INVALID")
     profile = (session.get("metadata") or {}).get("_relay_route", {}).get("protocol_profile") or {}
-    if (profile.get("supports_native_history_material_reuse") is not True
+    history_reuse_enabled = plan.get("history_reuse_enabled")
+    if history_reuse_enabled is False and plan.get("contract_version") == PLACEMENT_V3:
+        expected_kinds = list(
+            profile.get("history_material_part_kinds")
+            or profile.get("composite_interleaved_part_kinds")
+            or ()
+        )
+        if (profile.get("supports_composite_multimodal_sequence") is not True
+                or not expected_kinds
+                or plan.get("history_material_part_kinds") != expected_kinds):
+            raise MaterialPlacementError("MATERIAL_PLACEMENT_CONTRACT_INVALID")
+    elif (profile.get("supports_native_history_material_reuse") is not True
             or plan.get("history_material_part_kinds") != profile.get("history_material_part_kinds")):
         raise MaterialPlacementError("MATERIAL_PLACEMENT_CONTRACT_INVALID")
     if plan.get("plan_digest") != stable_hash({k: v for k, v in plan.items() if k != "plan_digest"}):
@@ -229,15 +256,25 @@ def verify_placement(plan, *, session, history):
             or plan.get("manifest_hash") != stable_hash(session.get("material_manifest") or [])
             or plan.get("history_digest") != stable_hash(history)):
         raise MaterialPlacementError("MATERIAL_PLACEMENT_CONTEXT_MISMATCH")
-    verified = verify_occurrences(session=session, history=history,
-        ledger=session.get("committed_material_ledger") or [], kinds=plan["history_material_part_kinds"])
+    if history_reuse_enabled is False and plan.get("contract_version") == PLACEMENT_V3:
+        ledger = session.get("committed_material_ledger") or []
+        if len(history) != int(session.get("history_version") or 0) or not isinstance(ledger, (list, tuple)):
+            raise MaterialPlacementError("HISTORY_MATERIAL_OCCURRENCE_CORRUPTED")
+        verified = [dict(o) for o in ledger]
+    else:
+        verified = verify_occurrences(session=session, history=history,
+            ledger=session.get("committed_material_ledger") or [], kinds=plan["history_material_part_kinds"])
     if verified != plan.get("verified_history_occurrences"):
         raise MaterialPlacementError("HISTORY_MATERIAL_OCCURRENCE_CORRUPTED")
     if (type(plan.get("binding_safety_seconds")) is not int
             or not 30 <= plan["binding_safety_seconds"] <= 3600):
         raise MaterialPlacementError("MATERIAL_PLACEMENT_CONTRACT_INVALID")
     explicit = plan["current_explicit_material_ids"]
-    inherited = {o.get("logical_parent_material_id") or o["material_id"] for o in verified}
+    inherited = (
+        {o.get("logical_parent_material_id") or o["material_id"] for o in verified}
+        if history_reuse_enabled is not False
+        else set()
+    )
     context_policy = plan.get("context_policy", "conversation")
     if context_policy not in {"conversation", "explicit", "session_materials_only"}:
         raise MaterialPlacementError("MATERIAL_PLACEMENT_CONTRACT_INVALID")

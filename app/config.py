@@ -7,7 +7,7 @@ from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
-RELAY_VERSION = "11.0.1"
+RELAY_VERSION = "11.0.2"
 BUILD_GIT_SHA = os.getenv("BUILD_GIT_SHA", "unknown")
 
 
@@ -198,11 +198,12 @@ class Settings(BaseSettings):
     material_task_lease_seconds: int = Field(default=120, ge=30, le=1800, alias="MATERIAL_TASK_LEASE_SECONDS")
     material_task_heartbeat_seconds: float = Field(default=25.0, ge=5.0, le=300.0, alias="MATERIAL_TASK_HEARTBEAT_SECONDS")
     material_parse_sync_timeout_seconds: float = Field(default=15.0, gt=0.0, le=120.0, alias="MATERIAL_PARSE_SYNC_TIMEOUT_SECONDS")
-    material_parse_sync_max_bytes: int = Field(default=2 * 1024 * 1024, gt=0, le=20 * 1024 * 1024, alias="MATERIAL_PARSE_SYNC_MAX_BYTES")
+    material_parse_timeout_seconds: float = Field(default=180.0, gt=0.0, le=1800.0, alias="MATERIAL_PARSE_TIMEOUT_SECONDS")
+    material_parse_sync_max_bytes: int = Field(default=512 * 1024, gt=0, le=20 * 1024 * 1024, alias="MATERIAL_PARSE_SYNC_MAX_BYTES")
     material_materialize_sync_timeout_seconds: float = Field(default=30.0, gt=0.0, le=180.0, alias="MATERIAL_MATERIALIZE_SYNC_TIMEOUT_SECONDS")
     material_max_part_bytes_default: int = Field(default=3 * 1024 * 1024, ge=64 * 1024, le=8 * 1024 * 1024, alias="MATERIAL_MAX_PART_BYTES_DEFAULT")
-    material_max_part_bytes_cap: int = Field(default=4 * 1024 * 1024, ge=64 * 1024, le=16 * 1024 * 1024, alias="MATERIAL_MAX_PART_BYTES_CAP")
-    material_max_visuals_per_source: int = Field(default=64, ge=1, le=256, alias="MATERIAL_MAX_VISUALS_PER_SOURCE")
+    material_max_part_bytes_cap: int = Field(default=8 * 1024 * 1024, ge=64 * 1024, le=16 * 1024 * 1024, alias="MATERIAL_MAX_PART_BYTES_CAP")
+    material_max_visuals_per_source: int = Field(default=0, ge=0, le=2048, alias="MATERIAL_MAX_VISUALS_PER_SOURCE")
     material_max_recipe_sources: int = Field(default=32, ge=1, le=128, alias="MATERIAL_MAX_RECIPE_SOURCES")
     material_max_composite_visuals_per_part: int = Field(default=64, ge=1, le=256, alias="MATERIAL_MAX_COMPOSITE_VISUALS_PER_PART")
     material_max_total_visuals_per_request: int = Field(default=128, ge=1, le=512, alias="MATERIAL_MAX_TOTAL_VISUALS_PER_REQUEST")
@@ -212,7 +213,7 @@ class Settings(BaseSettings):
     material_slice_default_max_bytes: int = Field(default=64 * 1024, ge=1024, le=512 * 1024, alias="MATERIAL_SLICE_DEFAULT_MAX_BYTES")
     material_slice_hard_max_bytes: int = Field(default=256 * 1024, ge=4 * 1024, le=2 * 1024 * 1024, alias="MATERIAL_SLICE_HARD_MAX_BYTES")
     material_docx_max_zip_ratio: float = Field(default=100.0, ge=5.0, le=1000.0, alias="MATERIAL_DOCX_MAX_ZIP_RATIO")
-    material_docx_max_uncompressed_bytes: int = Field(default=256 * 1024 * 1024, ge=1024 * 1024, le=1024 * 1024 * 1024, alias="MATERIAL_DOCX_MAX_UNCOMPRESSED_BYTES")
+    material_docx_max_uncompressed_bytes: int = Field(default=120 * 1024 * 1024, ge=1024 * 1024, le=1024 * 1024 * 1024, alias="MATERIAL_DOCX_MAX_UNCOMPRESSED_BYTES")
     material_chart_dpi: int = Field(default=150, ge=72, le=300, alias="MATERIAL_CHART_DPI")
 
     # Relay 3.1 Stateful Cache pre-dispatch budget. These calls are resource

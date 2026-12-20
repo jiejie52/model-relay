@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import math
 import mimetypes
 import os
 import posixpath
@@ -17,7 +18,15 @@ from app.materials.data_plane.parsing.chart_renderer import (
     image_dimensions_or_normalize,
     render_chart_png,
 )
-from app.materials.data_plane.parsing.integrity import ParseValidationError, validate_docx_archive
+from app.materials.data_plane.parsing.integrity import (
+    DEFAULT_MAX_UNCOMPRESSED_BYTES,
+    ParseValidationError,
+    build_head_tail_previews,
+    compute_ir_integrity,
+    normalize_zip_part_name,
+    read_zip_member_bounded,
+    validate_docx_archive,
+)
 
 PARSER_VERSION = "docx-ir/1.3"
 
@@ -46,9 +55,24 @@ def _local(tag: str) -> str:
     return tag.rsplit("}", 1)[-1] if "}" in str(tag) else str(tag)
 
 
-def _safe_xml(data: bytes) -> etree._Element:
-    parser = etree.XMLParser(resolve_entities=False, no_network=True, recover=True, huge_tree=False)
-    return etree.fromstring(data, parser=parser)
+def _safe_xml(data: bytes, *, error_sink: list[dict[str, Any]] | None = None, part: str = "") -> etree._Element:
+    parser = etree.XMLParser(
+        resolve_entities=False,
+        no_network=True,
+        recover=True,
+        huge_tree=False,
+        load_dtd=False,
+    )
+    root = etree.fromstring(data, parser=parser)
+    if error_sink is not None and len(parser.error_log) > 0:
+        error_sink.append(
+            {
+                "code": "XML_RECOVERED_PARSE",
+                "part": part,
+                "error_count": len(parser.error_log),
+            }
+        )
+    return root
 
 
 def _iter_block_elements(container: etree._Element) -> list[etree._Element]:
@@ -274,13 +298,23 @@ class _DocxIRParser:
         self.source_material_id = source_material_id
         self.sha256 = hashlib.sha256(self.data).hexdigest()
         self.document_id = "doc_" + self.sha256[:16]
-        self.max_visuals = max(1, int(options.get("max_visuals_per_source") or 64))
+        raw_max_visuals = options.get("max_visuals_per_source")
+        self.max_visuals = max(0, int(raw_max_visuals)) if raw_max_visuals is not None else 0
         self.chart_dpi = max(72, min(int(options.get("chart_dpi") or 150), 300))
+        self.preview_max_chars = max(50, min(int(options.get("preview_max_chars") or 200), 1000))
+        self.max_zip_member_bytes = max(
+            1024 * 1024,
+            int(options.get("max_uncompressed_bytes") or DEFAULT_MAX_UNCOMPRESSED_BYTES),
+        )
 
         self.rels_cache: dict[str, dict[str, dict[str, str]]] = {}
         self.xml_cache: dict[str, etree._Element] = {}
         self.visuals: dict[str, DerivedVisualPayload] = {}
         self.visual_truncated = False
+        self.omitted_asset_ids: list[str] = []
+        self.unavailable_objects: list[dict[str, Any]] = []
+        self.hyperlinks_index: list[dict[str, Any]] = []
+        self.bookmarks_index: list[dict[str, Any]] = []
         self.blocks: list[dict[str, Any]] = []
         self.comments: dict[str, dict[str, Any]] = {}
         self.footnotes: dict[str, str] = {}
@@ -288,6 +322,8 @@ class _DocxIRParser:
         self.styles: dict[str, dict[str, Any]] = {}
         self.warnings: list[dict[str, Any]] = []
         self.track_changes = {"insertions": 0, "deletions": 0}
+        self._ole_count = 0
+        self._smartart_count = 0
         self.counts = {
             k: 0
             for k in (
@@ -320,24 +356,36 @@ class _DocxIRParser:
         self._load_auxiliary()
 
     def _xml(self, part: str) -> etree._Element | None:
-        if part in self.xml_cache:
-            return self.xml_cache[part]
+        norm_part = normalize_zip_part_name(part)
+        if norm_part in self.xml_cache:
+            return self.xml_cache[norm_part]
         try:
-            root = _safe_xml(self.zf.read(part))
+            raw = read_zip_member_bounded(
+                self.zf,
+                norm_part,
+                max_bytes=self.max_zip_member_bytes,
+            )
+            root = _safe_xml(raw, error_sink=self.warnings, part=norm_part)
         except KeyError:
             return None
-        self.xml_cache[part] = root
+        self.xml_cache[norm_part] = root
         return root
 
     def _rels(self, part: str) -> dict[str, dict[str, str]]:
-        if part in self.rels_cache:
-            return self.rels_cache[part]
-        rp = _rels_path(part)
+        norm_part = normalize_zip_part_name(part)
+        if norm_part in self.rels_cache:
+            return self.rels_cache[norm_part]
+        rp = normalize_zip_part_name(_rels_path(norm_part))
         out: dict[str, dict[str, str]] = {}
         try:
-            root = _safe_xml(self.zf.read(rp))
+            raw = read_zip_member_bounded(
+                self.zf,
+                rp,
+                max_bytes=self.max_zip_member_bytes,
+            )
+            root = _safe_xml(raw, error_sink=self.warnings, part=rp)
         except KeyError:
-            self.rels_cache[part] = out
+            self.rels_cache[norm_part] = out
             return out
         for rel in root.findall("{%s}Relationship" % REL_NS):
             rid = rel.get("Id") or ""
@@ -345,10 +393,10 @@ class _DocxIRParser:
             mode = rel.get("TargetMode") or ""
             out[rid] = {
                 "type": rel.get("Type") or "",
-                "target": target if mode == "External" else _norm_part(part, target),
+                "target": target if mode == "External" else _norm_part(norm_part, target),
                 "external": "1" if mode == "External" else "0",
             }
-        self.rels_cache[part] = out
+        self.rels_cache[norm_part] = out
         return out
 
     def _load_auxiliary(self) -> None:
@@ -445,8 +493,12 @@ class _DocxIRParser:
             "relationship_id": rid,
         }
 
-    def _record_visual_limit(self, block_id: str) -> bool:
+    def _record_visual_limit(self, block_id: str, asset_id: str = "") -> bool:
+        if self.max_visuals <= 0:
+            return True
         if len(self.visuals) >= self.max_visuals:
+            if asset_id and asset_id not in self.omitted_asset_ids:
+                self.omitted_asset_ids.append(asset_id)
             if not self.visual_truncated:
                 self.visual_truncated = True
                 self.warnings.append(
@@ -466,6 +518,23 @@ class _DocxIRParser:
         if rel.get("external") == "1":
             aid = self._next_asset_id("IMG")
             self.counts["image"] += 1
+            self.warnings.append(
+                {
+                    "code": "EXTERNAL_IMAGE_NOT_FETCHED",
+                    "block_id": block_id,
+                    "asset_id": aid,
+                    "url": rel.get("target"),
+                }
+            )
+            self.unavailable_objects.append(
+                {
+                    "asset_id": aid,
+                    "kind": "image",
+                    "reason": "EXTERNAL_IMAGE_NOT_FETCHED",
+                    "block_id": block_id,
+                    "external_url": rel.get("target"),
+                }
+            )
             return {
                 "asset_id": aid,
                 "kind": "image",
@@ -476,11 +545,23 @@ class _DocxIRParser:
                 "mime_type": "",
                 "source_kind": source_kind,
             }
-        target = rel.get("target") or ""
+        target = normalize_zip_part_name(rel.get("target") or "")
         try:
-            blob = self.zf.read(target)
+            blob = read_zip_member_bounded(
+                self.zf,
+                target,
+                max_bytes=self.max_zip_member_bytes,
+            )
         except KeyError:
             self.warnings.append({"code": "IMAGE_PART_MISSING", "block_id": block_id, "message": f"Missing image part {target}"})
+            self.unavailable_objects.append(
+                {
+                    "kind": "image",
+                    "reason": "IMAGE_PART_MISSING",
+                    "block_id": block_id,
+                    "source_part": target,
+                }
+            )
             return None
         ext = os.path.splitext(target)[1].lower() or ".bin"
         mime = mimetypes.guess_type("x" + ext)[0] or "application/octet-stream"
@@ -488,7 +569,33 @@ class _DocxIRParser:
         aid = self._next_asset_id("IMG")
         self.counts["image"] += 1
         source_ref = f"{aid}@{block_id}"
-        if norm_mime.startswith("image/") and self._record_visual_limit(block_id):
+        is_vector_or_unreadable = (
+            width is None
+            or height is None
+            or norm_ext in {".wmf", ".emf", ".svg"}
+            or not norm_mime.startswith("image/")
+        )
+        if is_vector_or_unreadable:
+            self.warnings.append(
+                {
+                    "code": "VECTOR_IMAGE_NOT_RASTERIZED",
+                    "block_id": block_id,
+                    "asset_id": aid,
+                    "source_part": target,
+                    "mime_type": norm_mime,
+                }
+            )
+            self.unavailable_objects.append(
+                {
+                    "asset_id": aid,
+                    "kind": "image",
+                    "reason": "VECTOR_IMAGE_NOT_RASTERIZED",
+                    "block_id": block_id,
+                    "source_part": target,
+                    "mime_type": norm_mime,
+                }
+            )
+        elif self._record_visual_limit(block_id, aid):
             self.visuals[aid] = DerivedVisualPayload(
                 asset_id=aid,
                 kind="image",
@@ -521,8 +628,20 @@ class _DocxIRParser:
         root = self._xml(target)
         if root is None:
             self.warnings.append({"code": "CHART_PART_MISSING", "block_id": block_id, "message": f"Missing chart part {target}"})
+            self.unavailable_objects.append(
+                {
+                    "kind": "chart",
+                    "reason": "CHART_PART_MISSING",
+                    "block_id": block_id,
+                    "source_part": target,
+                }
+            )
             return None
-        info = self._parse_chart(root)
+        try:
+            info = self._parse_chart(root)
+        except Exception as exc:
+            self.warnings.append({"code": "CHART_PARSE_FAILED", "block_id": block_id, "message": str(exc)})
+            info = {"chart_type": "unknown", "title": "", "series": []}
         aid = self._next_asset_id("CHART")
         self.counts["chart"] += 1
         png_bytes = None
@@ -536,7 +655,7 @@ class _DocxIRParser:
         except Exception as exc:
             self.warnings.append({"code": "CHART_RENDER_FAILED", "block_id": block_id, "message": str(exc)})
         source_ref = f"{aid}@{block_id}"
-        if png_bytes and self._record_visual_limit(block_id):
+        if png_bytes and self._record_visual_limit(block_id, aid):
             chart_sha = bytes_sha256(png_bytes)
             self.visuals[aid] = DerivedVisualPayload(
                 asset_id=aid,
@@ -548,18 +667,17 @@ class _DocxIRParser:
                 sha256=chart_sha,
                 width=width,
                 height=height,
-                alt_text=info.get("title") or "",
-            ) if False else DerivedVisualPayload(
-                asset_id=aid,
-                kind="chart",
-                source_ref=source_ref,
-                data=png_bytes,
-                content_type="image/png",
-                extension=".png",
-                sha256=chart_sha,
-                width=width,
-                height=height,
                 caption=info.get("title") or "",
+            )
+        elif not png_bytes:
+            self.unavailable_objects.append(
+                {
+                    "asset_id": aid,
+                    "kind": "chart",
+                    "reason": "CHART_RENDER_UNAVAILABLE",
+                    "block_id": block_id,
+                    "source_part": target,
+                }
             )
         return {
             "asset_id": aid,
@@ -600,7 +718,8 @@ class _DocxIRParser:
                 out_nums: list[float | None] = []
                 for v in vs:
                     try:
-                        out_nums.append(float(v))
+                        parsed = float(v)
+                        out_nums.append(parsed if math.isfinite(parsed) else None)
                     except Exception:
                         out_nums.append(None)
                 return out_nums
@@ -748,8 +867,10 @@ class _DocxIRParser:
                         meta["textboxes"].append({"textbox_id": tid, "text": txt})
                         segments.append({"type": "textbox", "textbox_id": tid, "text": txt})
                 if child.xpath(".//o:OLEObject", namespaces=NS):
+                    self._ole_count += 1
                     self.warnings.append({"code": "OLE_DETECTED_UNSUPPORTED", "block_id": block_id})
                 if child.xpath('.//*[local-name()="relIds" and namespace-uri()="http://schemas.openxmlformats.org/drawingml/2006/diagram"]'):
+                    self._smartart_count += 1
                     self.warnings.append({"code": "SMARTART_DETECTED_UNSUPPORTED", "block_id": block_id})
                 texts: list[str] = []
                 for t in child.xpath("./w:t | ./w:tab | ./w:br", namespaces=NS):
@@ -841,6 +962,7 @@ class _DocxIRParser:
             "scope": scope,
             "rows": len(rows),
             "cols": max_grid_col,
+            "cells": cells,
             "merge_summary": merge_summary,
             "markdown": md,
             "section_path": list(self.section_stack),
@@ -1007,22 +1129,26 @@ class _DocxIRParser:
             for h in sec.get("headers") or []:
                 self._header_n += 1
                 oid = f"HDR{self._header_n:04d}"
+                hf_type = str(h.get("type") or "default")
                 self.section_stack = [f"Section {si}"]
                 bs = self._parse_part_blocks(h.get("part") or "", "header")
                 self.counts["header"] += 1
                 for b in bs:
                     b["section_index"] = si
                     b["scope_object_id"] = oid
+                    b["header_footer_type"] = hf_type
                 all_blocks.extend(bs)
             for f in sec.get("footers") or []:
                 self._footer_n += 1
                 oid = f"FTR{self._footer_n:04d}"
+                hf_type = str(f.get("type") or "default")
                 self.section_stack = [f"Section {si}"]
                 bs = self._parse_part_blocks(f.get("part") or "", "footer")
                 self.counts["footer"] += 1
                 for b in bs:
                     b["section_index"] = si
                     b["scope_object_id"] = oid
+                    b["header_footer_type"] = hf_type
                 all_blocks.extend(bs)
         self.section_stack = saved_sections
 
@@ -1039,6 +1165,7 @@ class _DocxIRParser:
         units_index: list[dict[str, Any]] = []
         visuals_index: list[dict[str, Any]] = []
         tables_index: list[dict[str, Any]] = []
+        citation_index: list[dict[str, Any]] = []
         outline: list[dict[str, Any]] = []
         section_unit_map: dict[str, list[str]] = {}
         active_section_id = "SEC0000"
@@ -1053,6 +1180,7 @@ class _DocxIRParser:
             heading_level: int | None = None,
             text: str = "",
             visual: dict[str, Any] | None = None,
+            header_footer_type: str | None = None,
         ) -> str:
             idx = len(units)
             uid = f"U{idx + 1:05d}"
@@ -1068,6 +1196,8 @@ class _DocxIRParser:
                 "text": text,
                 "char_count": len(text),
             }
+            if header_footer_type:
+                unit_obj["header_footer_type"] = header_footer_type
             if visual is not None:
                 unit_obj["visual"] = visual
             units.append(unit_obj)
@@ -1081,6 +1211,8 @@ class _DocxIRParser:
                 "section_id": active_section_id,
                 "char_count": len(text),
             }
+            if header_footer_type:
+                index_entry["header_footer_type"] = header_footer_type
             if visual is not None:
                 index_entry["asset_id"] = visual.get("asset_id")
             units_index.append(index_entry)
@@ -1089,19 +1221,21 @@ class _DocxIRParser:
         for b in all_blocks:
             bref = f"[{self.filename}#{b.get('block_id')}]"
             scope = str(b.get("scope") or "body")
+            hf_type = str(b.get("header_footer_type") or "") or None
             sec_path = list(b.get("section_path") or [])
             scope_prefix = (
-                f"[{self.filename}#{b.get('scope_object_id')}@{b.get('block_id')}] Section {b.get('section_index')} {scope}\n"
+                f"[{self.filename}#{b.get('scope_object_id')}@{b.get('block_id')}] Section {b.get('section_index')} {scope}({hf_type or 'default'})\n"
                 if scope in {"header", "footer"} and b.get("scope_object_id")
                 else ""
             )
-            if b.get("type") == "heading":
+            heading_title = str(b.get("text") or "").strip()
+            if b.get("type") == "heading" and scope == "body" and heading_title:
                 sec_counter += 1
                 active_section_id = f"SEC{sec_counter:04d}"
                 outline.append(
                     {
                         "section_id": active_section_id,
-                        "title": str(b.get("text") or "")[:180],
+                        "title": heading_title[:180],
                         "level": b.get("heading_level"),
                         "start_unit_index": len(units),
                         "end_unit_index": len(units),
@@ -1110,22 +1244,26 @@ class _DocxIRParser:
             if b.get("type") in {"heading", "paragraph"}:
                 textbuf = ""
 
-                def flush_text() -> None:
+                def flush_text() -> str | None:
                     nonlocal textbuf
                     t = textbuf.strip()
+                    created_uid: str | None = None
                     if t:
                         full = f"{scope_prefix}{bref}\n{t}"
-                        _append_unit(
+                        created_uid = _append_unit(
                             kind="heading" if b.get("type") == "heading" else "paragraph",
                             scope=scope,
                             source_ref=str(b.get("block_id") or ""),
                             section_path=sec_path,
                             heading_level=b.get("heading_level"),
                             text=full,
+                            header_footer_type=hf_type,
                         )
                     textbuf = ""
+                    return created_uid
 
                 asset_map = {a.get("asset_id"): a for a in b.get("assets") or []}
+                text_unit_ids: list[str] = []
                 for seg in b.get("segments") or []:
                     styp = seg.get("type")
                     if styp == "text":
@@ -1135,7 +1273,9 @@ class _DocxIRParser:
                     elif styp == "textbox":
                         textbuf += f"\n[{self.filename}#{seg.get('textbox_id')}@{b.get('block_id')}] 文本框：{seg.get('text', '')}\n"
                     elif styp == "asset":
-                        flush_text()
+                        flushed_uid = flush_text()
+                        if flushed_uid:
+                            text_unit_ids.append(flushed_uid)
                         a = asset_map.get(seg.get("asset_id")) or {}
                         aid = str(a.get("asset_id") or "")
                         vis_payload = self.visuals.get(aid)
@@ -1148,6 +1288,8 @@ class _DocxIRParser:
                                 else ""
                             )
                             fallback_text = f"[{self.filename}#{aid}@{b.get('block_id')}]\n{_chart_text(a)}{cap_line}"
+                        elif a.get("external_url"):
+                            fallback_text = f"[{self.filename}#{aid}@{b.get('block_id')}] 外部图片链接：{a.get('external_url')}"
                         else:
                             cap_text = caption or sem_label or "图片/图形资产"
                             fallback_text = f"[{self.filename}#{aid}@{b.get('block_id')}] {cap_text}"
@@ -1175,6 +1317,7 @@ class _DocxIRParser:
                             section_path=sec_path,
                             text=fallback_text,
                             visual=vis_meta,
+                            header_footer_type=hf_type,
                         )
                         if vis_payload is not None:
                             visuals_index.append(
@@ -1191,23 +1334,71 @@ class _DocxIRParser:
                                     "caption": caption,
                                 }
                             )
-                flush_text()
+                flushed_uid = flush_text()
+                if flushed_uid:
+                    text_unit_ids.append(flushed_uid)
+                anchor_uid = text_unit_ids[-1] if text_unit_ids else None
+                for h in b.get("hyperlinks") or []:
+                    self.hyperlinks_index.append(
+                        {
+                            "hyperlink_id": h.get("hyperlink_id"),
+                            "kind": h.get("kind"),
+                            "text": h.get("text"),
+                            "url": h.get("url"),
+                            "anchor": h.get("anchor"),
+                            "block_id": b.get("block_id"),
+                            "unit_id": anchor_uid,
+                        }
+                    )
+                    citation_index.append(
+                        {
+                            "kind": "hyperlink",
+                            "id": h.get("hyperlink_id"),
+                            "block_id": b.get("block_id"),
+                            "unit_id": anchor_uid,
+                        }
+                    )
+                for bmk in b.get("bookmarks") or []:
+                    self.bookmarks_index.append(
+                        {
+                            "bookmark_id": bmk.get("bookmark_id"),
+                            "name": bmk.get("name"),
+                            "block_id": b.get("block_id"),
+                            "unit_id": anchor_uid,
+                        }
+                    )
+                    citation_index.append(
+                        {
+                            "kind": "bookmark",
+                            "id": bmk.get("bookmark_id"),
+                            "block_id": b.get("block_id"),
+                            "unit_id": anchor_uid,
+                        }
+                    )
 
                 for note in b.get("footnotes") or []:
-                    _append_unit(
+                    nuid = _append_unit(
                         kind="note",
                         scope=scope,
                         source_ref=f"{note.get('note_id')}@{b.get('block_id')}",
                         section_path=sec_path,
                         text=f"[{self.filename}#{note.get('note_id')}@{b.get('block_id')}]\n脚注：{note.get('text', '')}",
+                        header_footer_type=hf_type,
+                    )
+                    citation_index.append(
+                        {"kind": "footnote", "id": note.get("note_id"), "block_id": b.get("block_id"), "unit_id": nuid}
                     )
                 for note in b.get("endnotes") or []:
-                    _append_unit(
+                    nuid = _append_unit(
                         kind="note",
                         scope=scope,
                         source_ref=f"{note.get('note_id')}@{b.get('block_id')}",
                         section_path=sec_path,
                         text=f"[{self.filename}#{note.get('note_id')}@{b.get('block_id')}]\n尾注：{note.get('text', '')}",
+                        header_footer_type=hf_type,
+                    )
+                    citation_index.append(
+                        {"kind": "endnote", "id": note.get("note_id"), "block_id": b.get("block_id"), "unit_id": nuid}
                     )
                 for c in b.get("comments") or []:
                     details = [
@@ -1219,12 +1410,16 @@ class _DocxIRParser:
                     if c.get("anchor_text"):
                         details.append(f"锚定文本：{c.get('anchor_text')}")
                     details.append(f"批注正文：{c.get('text', '')}")
-                    _append_unit(
+                    cuid = _append_unit(
                         kind="note",
                         scope=scope,
                         source_ref=f"{c.get('comment_id')}@{b.get('block_id')}",
                         section_path=sec_path,
                         text="\n".join(details),
+                        header_footer_type=hf_type,
+                    )
+                    citation_index.append(
+                        {"kind": "comment", "id": c.get("comment_id"), "block_id": b.get("block_id"), "unit_id": cuid}
                     )
             elif b.get("type") == "table":
                 caption = (
@@ -1239,6 +1434,7 @@ class _DocxIRParser:
                     source_ref=str(b.get("table_id") or b.get("block_id") or ""),
                     section_path=sec_path,
                     text=txt,
+                    header_footer_type=hf_type,
                 )
                 tables_index.append(
                     {
@@ -1247,12 +1443,60 @@ class _DocxIRParser:
                         "caption": b.get("caption") or "",
                         "rows": int(b.get("rows") or 0),
                         "cols": int(b.get("cols") or 0),
+                        "cells": b.get("cells") or [],
+                        "merge_summary": b.get("merge_summary") or [],
                     }
                 )
-            if outline:
-                outline[-1]["end_unit_index"] = max(0, len(units) - 1)
+            if outline and scope == "body" and units:
+                outline[-1]["end_unit_index"] = max(int(outline[-1]["start_unit_index"]), len(units) - 1)
 
         total_chars = sum(int(u.get("char_count") or 0) for u in units)
+
+        def _dim(support: str, count: int, *, partial_if: bool = False, unsupported: bool = False) -> dict[str, Any]:
+            if unsupported:
+                status = "unsupported" if count > 0 else "not_present"
+            elif count <= 0:
+                status = "not_present"
+            elif partial_if:
+                status = "partial"
+            else:
+                status = "complete"
+            return {"support": support, "detected_count": count, "status": status}
+
+        tc_count = int(self.track_changes.get("insertions") or 0) + int(self.track_changes.get("deletions") or 0)
+        unavail_img = any(x.get("kind") == "image" for x in self.unavailable_objects)
+        unavail_chart = any(x.get("kind") == "chart" for x in self.unavailable_objects)
+        completeness = {
+            "heading": _dim("complete", int(self.counts.get("heading") or 0)),
+            "paragraph": _dim("complete", int(self.counts.get("paragraph") or 0)),
+            "table": _dim("complete", int(self.counts.get("table") or 0)),
+            "image": _dim("conditional", int(self.counts.get("image") or 0), partial_if=unavail_img),
+            "chart": _dim("conditional", int(self.counts.get("chart") or 0), partial_if=unavail_chart),
+            "textbox": _dim("complete", int(self.counts.get("textbox") or 0)),
+            "equation": _dim("complete", int(self.counts.get("equation") or 0)),
+            "hyperlink": _dim("complete", int(self.counts.get("hyperlink") or 0)),
+            "bookmark": _dim("complete", int(self.counts.get("bookmark") or 0)),
+            "comment": _dim("complete", int(self.counts.get("comment") or 0)),
+            "footnote": _dim("complete", int(self.counts.get("footnote") or 0)),
+            "endnote": _dim("complete", int(self.counts.get("endnote") or 0)),
+            "header": _dim("complete", int(self.counts.get("header") or 0)),
+            "footer": _dim("complete", int(self.counts.get("footer") or 0)),
+            "track_changes": _dim("normalized", tc_count),
+            "ole_objects": _dim("unsupported", int(self._ole_count), unsupported=True),
+            "smartart_diagrams": _dim("unsupported", int(self._smartart_count), unsupported=True),
+        }
+        integrity_info = compute_ir_integrity(
+            units,
+            completeness=completeness,
+            unavailable_objects=self.unavailable_objects,
+            omitted_item_count=len(self.omitted_asset_ids),
+            projection_truncated=self.visual_truncated,
+            truncation_reasons=["VISUAL_ASSET_LIMIT_REACHED"] if self.visual_truncated else None,
+        )
+        head_preview, tail_preview = build_head_tail_previews(
+            units,
+            preview_max_chars=self.preview_max_chars,
+        )
         manifest = {
             "schema_version": "relay-material-manifest/1",
             "parser_version": PARSER_VERSION,
@@ -1261,13 +1505,24 @@ class _DocxIRParser:
             "filename": self.filename,
             "content_type": self.content_type,
             "source_sha256": self.sha256,
+            "char_count": total_chars,
+            "estimated_tokens": max(1, total_chars // 2),
+            "head_preview": head_preview,
+            "tail_preview": tail_preview,
             "stats": {
                 **self.counts,
                 "unit_count": len(units),
                 "total_chars": total_chars,
                 "visual_count": len(visuals_index),
                 "table_count": len(tables_index),
+                "visuals_materialized": len(visuals_index),
+                "omitted_assets": len(self.omitted_asset_ids),
+                "unavailable_objects": len(self.unavailable_objects),
             },
+            "completeness": completeness,
+            "integrity": integrity_info,
+            "omitted_asset_ids": self.omitted_asset_ids,
+            "unavailable_objects": self.unavailable_objects,
             "outline": outline,
             "tables_index": tables_index,
             "visuals_index": visuals_index,
@@ -1280,6 +1535,13 @@ class _DocxIRParser:
             "outline": outline,
             "section_unit_map": section_unit_map,
             "counts": self.counts,
+            "completeness": completeness,
+            "integrity": integrity_info,
+            "tables_index": tables_index,
+            "visuals_index": visuals_index,
+            "hyperlinks_index": self.hyperlinks_index,
+            "bookmarks_index": self.bookmarks_index,
+            "citation_index": citation_index,
         }
         return ParsedDocumentResult(
             parser_version=PARSER_VERSION,
@@ -1300,7 +1562,7 @@ def parse_docx_bytes(
 ) -> ParsedDocumentResult:
     opts = dict(options or {})
     max_ratio = float(opts.get("max_zip_ratio") or 100.0)
-    max_uncompressed = int(opts.get("max_uncompressed_bytes") or 256 * 1024 * 1024)
+    max_uncompressed = int(opts.get("max_uncompressed_bytes") or DEFAULT_MAX_UNCOMPRESSED_BYTES)
     try:
         with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
             validate_docx_archive(

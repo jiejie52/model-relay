@@ -446,6 +446,8 @@ class ResultCommitter:
         from app.core.material_placement import PLACEMENT_V3, route_identity, transport_user_parts
 
         parts, _ = transport_user_parts(transport)
+        protocol = str(snapshot.get("effective_wire_protocol") or snapshot.get("protocol") or "").strip().lower()
+        has_physical_wire_parts = protocol in {"gemini_native", "gemini_interactions", "responses"}
         placement = snapshot["material_placement_plan"]
         identity = route_identity(session)
         history_version = int(request_row["expected_history_version"]) + 1
@@ -465,9 +467,12 @@ class ResultCommitter:
                 or isinstance(wire_idx, bool)
                 or not isinstance(wire_idx, int)
                 or wire_idx < 0
-                or wire_idx >= len(parts)
-                or occ["part_digest"] != stable_hash(parts[wire_idx])
             ):
+                raise ExecutionConflictError("Projected occurrence does not match committed native history")
+            if has_physical_wire_parts:
+                if wire_idx >= len(parts) or occ["part_digest"] != stable_hash(parts[wire_idx]):
+                    raise ExecutionConflictError("Projected occurrence does not match committed native history")
+            elif parts and wire_idx >= len(parts):
                 raise ExecutionConflictError("Projected occurrence does not match committed native history")
             committed_occurrences.append(occ)
 
@@ -494,6 +499,8 @@ class ResultCommitter:
                 raise ExecutionConflictError("Archived material occurrences are missing or reordered")
             last_idx = idx
             if parent_id is not None:
+                if not str(occ.get("composite_parent_sha256") or ""):
+                    raise ExecutionConflictError("Composite child occurrence missing composite_parent_sha256")
                 child_counts[str(parent_id)] = child_counts.get(str(parent_id), 0) + 1
             else:
                 flat_counts[str(occ["material_id"])] = flat_counts.get(str(occ["material_id"]), 0) + 1
@@ -511,6 +518,12 @@ class ResultCommitter:
             if mrow.get("material_kind") == "multimodal_sequence":
                 if flat_counts.get(eid, 0) != 0:
                     raise ExecutionConflictError("Archived material occurrences are missing or reordered")
+                vis_refs = mrow.get("referenced_visual_material_ids")
+                if not (isinstance(vis_refs, list) and vis_refs):
+                    dp = (mrow.get("metadata") or {}).get("_relay_material_data_plane") or {}
+                    vis_refs = dp.get("visual_material_ids") or ()
+                if vis_refs and child_counts.get(eid, 0) < 1:
+                    raise ExecutionConflictError("Composite multimodal_sequence produced zero child occurrences")
             elif flat_counts.get(eid, 0) != 1 or child_counts.get(eid, 0) != 0:
                 raise ExecutionConflictError("Archived material occurrences are missing or reordered")
 
@@ -518,17 +531,21 @@ class ResultCommitter:
 
     @staticmethod
     def _build_committed_anchor(snapshot, topology, binding, history, observation, request_row, upstream_handle):
-        from datetime import datetime, timedelta
+        from datetime import datetime, timedelta, timezone
         from app.core.continuation_fingerprint import continuation_material_references, extend_native_prefix, native_prefix_chain
+
+        def _parse_iso_utc(raw: str) -> datetime:
+            dt = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+            return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
 
         occurrences = [occ for turn in history for occ in (turn.get("material_occurrences") or [])]
         recorded_at = observation.get("recorded_at")
-        created_at = datetime.fromisoformat(recorded_at) if recorded_at else utcnow()
+        created_at = _parse_iso_utc(recorded_at) if recorded_at else utcnow()
         expiry = created_at + timedelta(seconds=topology["retention_ttl_seconds"])
         for occ in occurrences:
             material_expiry = occ["binding"].get("expires_at")
             if material_expiry:
-                expiry = min(expiry, datetime.fromisoformat(material_expiry))
+                expiry = min(expiry, _parse_iso_utc(material_expiry))
         chain = topology["turn_prefix_chain"]
         head = topology["parent_head_fingerprint"]
         if snapshot.get("protocol") == "gemini_interactions" and native_prefix_chain(head, history[:-1]) != chain:

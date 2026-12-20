@@ -50,9 +50,10 @@ _CONTINUATION_SCHEMA_MIGRATION = "sql/019_continuation_schema_repair.sql"
 _DATA_PLANE_SCHEMA_PROBES: tuple[tuple[str, str], ...] = (
     (
         "relay_materials",
-        "id,material_kind,parse_status,parse_mode,parser_version,"
+        "id,material_kind,parse_status,parse_mode,parse_execution,parser_version,"
         "manifest_object_id,ir_sequence_object_id,ir_structure_object_id,"
-        "composite_object_id,recipe_sha256,parse_error,parsed_at",
+        "composite_object_id,recipe_sha256,parse_error,parsed_at,"
+        "parse_started_at,parse_task_id,declared_modalities,referenced_visual_material_ids",
     ),
     (
         "relay_material_lineage",
@@ -60,10 +61,10 @@ _DATA_PLANE_SCHEMA_PROBES: tuple[tuple[str, str], ...] = (
     ),
     (
         "relay_material_tasks",
-        "id,task_type,execution_pool,execution_mode,status,lease_owner,lease_epoch",
+        "id,task_type,execution_pool,execution_mode,status,lease_owner,lease_epoch,heartbeat_at,expires_at",
     ),
 )
-_DATA_PLANE_SCHEMA_MIGRATION = "sql/022_material_data_plane.sql"
+_DATA_PLANE_SCHEMA_MIGRATION = "sql/024_material_data_plane_hardening.sql"
 
 
 class ContinuationSchemaError(RuntimeError):
@@ -1870,11 +1871,17 @@ class RelayV2Repository(RelayRepository):
     async def get_material_lineage(
         self,
         *,
+        tenant_id: str | None = None,
+        conversation_hash: str | None = None,
         parent_material_id: str | None = None,
         child_material_id: str | None = None,
         relation: str | None = None,
     ) -> list[dict[str, Any]]:
         filters: dict[str, str] = {}
+        if tenant_id:
+            filters["tenant_id"] = f"eq.{tenant_id}"
+        if conversation_hash:
+            filters["conversation_hash"] = f"eq.{conversation_hash}"
         if parent_material_id:
             filters["parent_material_id"] = f"eq.{parent_material_id}"
         if child_material_id:
@@ -1888,6 +1895,7 @@ class RelayV2Repository(RelayRepository):
         )
 
     async def create_or_get_material_task(self, row: dict[str, Any]) -> dict[str, Any]:
+        from app.materials.data_plane.parsing.integrity import ParseValidationError
         from app.supabase import SupabaseError
 
         try:
@@ -1899,20 +1907,37 @@ class RelayV2Repository(RelayRepository):
                     "relay_material_tasks",
                     filters={
                         "tenant_id": f"eq.{row['tenant_id']}",
+                        "task_type": f"eq.{row['task_type']}",
                         "idempotency_key": f"eq.{row['idempotency_key']}",
                     },
                     limit=1,
                 )
                 if existing:
-                    return existing[0]
+                    task = existing[0]
+                    if (
+                        task.get("conversation_hash") != row.get("conversation_hash")
+                        or task.get("payload_sha256") != row.get("payload_sha256")
+                    ):
+                        raise ParseValidationError(
+                            "IDEMPOTENCY_CONFLICT",
+                            "Idempotency-Key conflicts with an existing material task payload or owner scope",
+                            status_code=409,
+                        ) from exc
+                    return task
             raise
 
     async def get_material_task(
-        self, task_id: str | UUID, *, tenant_id: str | None = None
+        self,
+        task_id: str | UUID,
+        *,
+        tenant_id: str | None = None,
+        conversation_hash: str | None = None,
     ) -> dict[str, Any] | None:
         filters: dict[str, str] = {"id": f"eq.{task_id}"}
         if tenant_id:
             filters["tenant_id"] = f"eq.{tenant_id}"
+        if conversation_hash:
+            filters["conversation_hash"] = f"eq.{conversation_hash}"
         rows = await self.backend.select("relay_material_tasks", filters=filters, limit=1)
         return rows[0] if rows else None
 
@@ -2017,6 +2042,28 @@ class RelayV2Repository(RelayRepository):
                 "p_error": error,
             },
         )
+        return raw if isinstance(raw, dict) else {}
+
+    async def reconcile_stale_sync_material_tasks_v1(
+        self,
+        *,
+        tenant_id: str,
+        conversation_hash: str,
+        task_id: str | UUID | None = None,
+        material_id: str | None = None,
+        sync_timeout_seconds: int = 30,
+        error: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "p_tenant_id": tenant_id,
+            "p_conversation_hash": conversation_hash,
+            "p_task_id": str(task_id) if task_id is not None else None,
+            "p_material_id": material_id,
+            "p_sync_timeout_seconds": int(sync_timeout_seconds),
+        }
+        if error is not None:
+            payload["p_error"] = error
+        raw = await self.backend.rpc("reconcile_stale_sync_material_tasks_v1", payload)
         return raw if isinstance(raw, dict) else {}
 
     async def has_unfinished_material_tasks(self, pools: set[str] | list[str]) -> bool:

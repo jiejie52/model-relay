@@ -10,6 +10,8 @@ from uuid import UUID, uuid4
 
 import httpx
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response, status
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
 
 from app.config import get_settings
 from app.control_plane.definitions import ModelControlPlane
@@ -187,11 +189,18 @@ async def lifespan(_: FastAPI):
     from app.materials.data_plane.service import MaterialDataPlaneService
 
     wake_notifier = WorkerWakeNotifier()
+    material_wake_client: httpx.AsyncClient | None = None
+    if settings.effective_material_worker_wake_url:
+        material_wake_client = httpx.AsyncClient(
+            timeout=httpx.Timeout(settings.worker_wake_timeout_seconds),
+            follow_redirects=False,
+        )
     material_data_plane = MaterialDataPlaneService(
         repo,
         storage_registry,
         settings,
-        http_client=getattr(wake_notifier, "_client", None),
+        http_client=material_wake_client,
+        owns_http_client=material_wake_client is not None,
     )
 
     app.state.settings = settings
@@ -252,18 +261,44 @@ async def lifespan(_: FastAPI):
         await backend.close()
 
 
-app = FastAPI(title="Model Relay API", version=API_VERSION, build_git_sha=BUILD_GIT_SHA, lifespan=lifespan)
+app = FastAPI(title="Model Relay API", version=API_VERSION, lifespan=lifespan)
 app.include_router(dify_relay_gateway_router)
 app.include_router(relay_v2_router)
+
+
+@app.exception_handler(RequestValidationError)
+async def _redacted_validation_exception_handler(request: Request, exc: RequestValidationError) -> JSONResponse:
+    summary = [
+        {
+            "loc": [str(part) for part in item.get("loc", ())],
+            "type": item.get("type"),
+            "msg": item.get("msg"),
+        }
+        for item in exc.errors(include_url=False, include_input=False, include_context=False)
+    ]
+    log_warning(
+        logger,
+        "api_request_validation_failed",
+        method=request.method,
+        path=request.url.path,
+        http_status=422,
+        failure_class="client",
+        validation_errors=summary,
+    )
+    return JSONResponse(status_code=422, content={"detail": summary})
 
 
 @app.middleware("http")
 async def relay_http_logging(request: Request, call_next):
     start_ms = now_ms()
     wake_notifier = getattr(app.state, "worker_wake_notifier", None)
+    data_plane = getattr(app.state, "material_data_plane", None)
+    is_data_plane_path = request.url.path.startswith("/v2/materials")
     should_wake_worker = settings.worker_follow_api_enabled
-    if should_wake_worker and wake_notifier is not None:
+    if should_wake_worker and wake_notifier is not None and not is_data_plane_path:
         wake_notifier.notify(reason="api-request-start")
+    elif is_data_plane_path and data_plane is not None and settings.effective_material_worker_wake_url:
+        asyncio.create_task(data_plane.wake_material_worker(reason="api-material-request-start"))
     try:
         response = await call_next(request)
     except Exception as exc:
@@ -294,8 +329,10 @@ async def relay_http_logging(request: Request, call_next):
     # A long API request may outlive the Worker's short active grace window. A
     # second debounced signal after completion closes the enqueue/wake race without
     # adding latency to the caller-facing response path.
-    if should_wake_worker and wake_notifier is not None:
+    if should_wake_worker and wake_notifier is not None and not is_data_plane_path:
         wake_notifier.notify(reason="api-request-complete")
+    elif is_data_plane_path and data_plane is not None and settings.effective_material_worker_wake_url:
+        asyncio.create_task(data_plane.wake_material_worker(reason="api-material-request-complete"))
     return response
 
 

@@ -174,6 +174,11 @@ def build_candidate(
         contract = base.contract(original.capability_contract_id)
         if not connection or not profile or not contract or profile.protocol != connection.protocol:
             raise DeclarationError(f"model {model} channel {channel}: registered protocol contract unavailable")
+        from app.protocol_adapters.wire_projection.history_capabilities import validate_composite_capability
+        try:
+            validate_composite_capability(profile.canonical())
+        except ValueError as exc:
+            raise DeclarationError(f"model {model} channel {channel}: {exc}") from exc
         from app.control_plane.cache_contracts import validate_supply_cache_transport
         validate_supply_cache_transport(connection,contract,requires_file_adapter=original.requires_file_adapter)
         physical_key = model, deployment, original.connection_id

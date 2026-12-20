@@ -9,6 +9,7 @@ from typing import Any
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response, status
+from fastapi.responses import JSONResponse
 from pydantic import ValidationError
 
 from app.core.raw_error import raw_body_inline_fields
@@ -97,7 +98,7 @@ def _validation_error_summary(exc: ValidationError) -> list[dict[str, Any]]:
     structural location/type/message required for operations.
     """
     summary: list[dict[str, Any]] = []
-    for item in exc.errors(include_url=False):
+    for item in exc.errors(include_url=False, include_input=False, include_context=False):
         summary.append(
             {
                 "loc": [str(part) for part in item.get("loc", ())],
@@ -295,10 +296,12 @@ async def _material_response(request: Request, row: dict[str, Any], *, parse_tas
         ordinal=row.get("ordinal"),
         material_kind=str(row.get("material_kind") or "atomic"),
         parse_mode=str(row.get("parse_mode") or "none"),
+        parse_execution=str(row.get("parse_execution") or "none"),
         parse_status=str(row.get("parse_status") or "none"),
-        parse_task_id=parse_task_id,
+        parse_task_id=parse_task_id or (str(row["parse_task_id"]) if row.get("parse_task_id") else None),
         manifest_object_id=row.get("manifest_object_id"),
         recipe_sha256=row.get("recipe_sha256"),
+        parse_error=row.get("parse_error") if isinstance(row.get("parse_error"), dict) else None,
         created_at=_dt(row.get("created_at")),
     )
 
@@ -358,8 +361,10 @@ async def create_material(
     provider: str | None = None
     model: str | None = None
     purpose = "inference_input"
+    purpose_explicit = False
     parse_mode = "none"
-    parse_execution = "async"
+    parse_execution = "auto"
+    preview_max_chars = 2000
     parse_options: dict[str, Any] = {}
     durability_policy = _settings(request).material_default_durability_policy
     fallback_policy = _settings(request).material_default_fallback_policy
@@ -409,10 +414,17 @@ async def create_material(
             provider = str(form.get("provider") or "") or None
             model = str(form.get("model") or "") or None
             parse_mode = str(form.get("parse_mode") or "none").strip().lower()
-            parse_execution = str(form.get("parse_execution") or "async").strip().lower()
+            parse_execution = str(form.get("parse_execution") or "auto").strip().lower()
+            if form.get("preview_max_chars") not in (None, ""):
+                preview_max_chars = int(form["preview_max_chars"])
+                if preview_max_chars < 0 or preview_max_chars > 4000:
+                    raise ValueError("preview_max_chars must be between 0 and 4000")
             raw_parse_opts = form.get("parse_options")
             if raw_parse_opts:
                 parse_options = json.loads(str(raw_parse_opts))
+                if not isinstance(parse_options, dict):
+                    raise ValueError("parse_options must be a JSON object")
+            purpose_explicit = form.get("purpose") not in (None, "")
             purpose = str(form.get("purpose") or ("source_document" if parse_mode == "structured_ir" else "inference_input"))
             legacy_target_connection_id = str(form.get("target_connection_id") or "") or None
             durability_policy = str(form.get("durability_policy") or _settings(request).material_default_durability_policy)
@@ -438,8 +450,14 @@ async def create_material(
             model = payload.model
             parse_mode = payload.parse_mode
             parse_execution = payload.parse_execution
+            preview_max_chars = int(payload.preview_max_chars)
             parse_options = dict(payload.parse_options or {})
-            purpose = "source_document" if (parse_mode == "structured_ir" and payload.purpose == "inference_input" and not model) else payload.purpose
+            purpose_explicit = "purpose" in payload.model_fields_set
+            purpose = (
+                "source_document"
+                if (parse_mode == "structured_ir" and not purpose_explicit)
+                else payload.purpose
+            )
             legacy_target_connection_id = payload.target_connection_id
             durability_policy = payload.durability_policy
             fallback_policy = payload.fallback_policy
@@ -553,8 +571,43 @@ async def create_material(
         )
         raise HTTPException(status_code=400, detail="purpose must be inference_input, archive or source_document")
 
-    if parse_mode == "structured_ir" and purpose == "inference_input":
+    if parse_mode not in {"none", "structured_ir"}:
+        raise HTTPException(
+            status_code=422,
+            detail={"source": "relay", "code": "INVALID_PARSE_MODE", "message": "parse_mode must be none or structured_ir"},
+        )
+    if parse_execution not in {"auto", "sync", "async"}:
+        raise HTTPException(
+            status_code=422,
+            detail={"source": "relay", "code": "INVALID_PARSE_EXECUTION", "message": "parse_execution must be auto, sync or async"},
+        )
+    if parse_mode == "structured_ir" and purpose_explicit and purpose == "inference_input":
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "source": "relay",
+                "code": "MATERIAL_PURPOSE_PARSE_CONFLICT",
+                "message": "purpose='inference_input' cannot be combined with parse_mode='structured_ir'; use purpose='source_document' or 'archive'",
+            },
+        )
+    if parse_mode == "structured_ir" and not purpose_explicit:
         purpose = "source_document"
+
+    effective_parse_execution = "none"
+    if parse_mode == "structured_ir":
+        parse_options = {**dict(parse_options or {}), "preview_max_chars": preview_max_chars}
+        try:
+            effective_parse_execution = _data_plane(request).resolve_parse_execution(
+                parse_execution=parse_execution,
+                filename=str(filename or "material.bin"),
+                content_type=content_type,
+                size_bytes=len(data) if data is not None else declared_size,
+            )
+        except ParseValidationError as exc:
+            raise HTTPException(
+                status_code=exc.status_code,
+                detail={"source": "relay", "code": exc.code, "message": exc.message},
+            ) from exc
 
     route: RouteBinding | None = None
     eligible_contracts: list[dict[str, Any]] = []
@@ -649,6 +702,7 @@ async def create_material(
             purpose=purpose,
             eligible_contracts=eligible_contracts,
             parse_mode=parse_mode,
+            parse_execution=effective_parse_execution,
         )
     except MaterialIngressError as exc:
         detail = exc.detail if isinstance(exc.detail, dict) else {"message": str(exc)}
@@ -731,7 +785,7 @@ async def create_material(
         try:
             parse_info = await _data_plane(request).enqueue_or_run_parse(
                 material_row=row,
-                parse_execution=parse_execution,
+                parse_execution=effective_parse_execution,
                 parse_options=parse_options,
             )
             parse_task_id = parse_info.get("task_id")
@@ -779,9 +833,13 @@ async def get_material_task(
     request: Request,
     owner: tuple[str, str] = Depends(require_owner_headers),
 ) -> dict[str, Any]:
-    tenant_id, _conversation_hash = owner
+    tenant_id, conversation_hash = owner
     try:
-        return await _data_plane(request).get_task(task_id=task_id, tenant_id=tenant_id)
+        return await _data_plane(request).get_task(
+            task_id=task_id,
+            tenant_id=tenant_id,
+            conversation_hash=conversation_hash,
+        )
     except ParseValidationError as exc:
         raise HTTPException(
             status_code=exc.status_code,
@@ -793,14 +851,27 @@ async def get_material_task(
 async def materialize_materials(
     body: MaterialMaterializeRequest,
     request: Request,
-) -> dict[str, Any]:
+    owner: tuple[str, str] = Depends(require_owner_headers),
+    idempotency_key: str = Header(alias="Idempotency-Key", min_length=1, max_length=500),
+) -> Response:
+    tenant_id, conversation_hash = owner
+    if (body.tenant_id and body.tenant_id != tenant_id) or (
+        body.conversation_hash and body.conversation_hash != conversation_hash
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail={"source": "relay", "code": "OWNER_SCOPE_MISMATCH", "message": "Body tenant/conversation does not match owner headers"},
+        )
     try:
-        return await _data_plane(request).materialize(
-            tenant_id=body.tenant_id,
-            conversation_hash=body.conversation_hash,
+        result = await _data_plane(request).materialize(
+            tenant_id=tenant_id,
+            conversation_hash=conversation_hash,
+            idempotency_key=idempotency_key,
             recipe=body.recipe,
             execution_mode=body.execution_mode,
         )
+        status_code = 202 if str(result.get("status") or "") in {"queued", "running"} else 200
+        return JSONResponse(status_code=status_code, content=result)
     except ParseValidationError as exc:
         raise HTTPException(
             status_code=exc.status_code,
@@ -812,11 +883,20 @@ async def materialize_materials(
 async def scan_materials(
     body: MaterialScanRequest,
     request: Request,
+    owner: tuple[str, str] = Depends(require_owner_headers),
 ) -> dict[str, Any]:
+    tenant_id, conversation_hash = owner
+    if (body.tenant_id and body.tenant_id != tenant_id) or (
+        body.conversation_hash and body.conversation_hash != conversation_hash
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail={"source": "relay", "code": "OWNER_SCOPE_MISMATCH", "message": "Body tenant/conversation does not match owner headers"},
+        )
     try:
         return await _data_plane(request).scan(
-            tenant_id=body.tenant_id,
-            conversation_hash=body.conversation_hash,
+            tenant_id=tenant_id,
+            conversation_hash=conversation_hash,
             material_ids=body.material_ids,
             patterns=body.patterns,
             case_sensitive=body.case_sensitive,
@@ -835,14 +915,32 @@ async def get_material_manifest(
     material_id: str,
     request: Request,
     owner: tuple[str, str] = Depends(require_owner_headers),
-) -> dict[str, Any]:
+) -> Response:
     tenant_id, conversation_hash = owner
     try:
-        return await _data_plane(request).get_manifest(
+        result = await _data_plane(request).get_manifest(
             material_id=material_id,
             tenant_id=tenant_id,
             conversation_hash=conversation_hash,
         )
+        p_status = str(result.get("parse_status") or "none")
+        if p_status in {"queued", "running"}:
+            return JSONResponse(status_code=202, content={"poll_after_seconds": 2, **result})
+        if p_status == "failed":
+            err = result.get("parse_error") if isinstance(result.get("parse_error"), dict) else {}
+            err_code = int(err.get("status_code") or 422)
+            return JSONResponse(
+                status_code=err_code if 400 <= err_code < 600 else 422,
+                content={
+                    "detail": {
+                        "source": err.get("source") or "relay_data_plane",
+                        "code": err.get("code") or "MATERIAL_PARSE_FAILED",
+                        "message": err.get("message") or "Material parsing failed",
+                    },
+                    **result,
+                },
+            )
+        return JSONResponse(status_code=200, content=result)
     except ParseValidationError as exc:
         raise HTTPException(
             status_code=exc.status_code,
@@ -858,10 +956,17 @@ async def slice_material(
     owner: tuple[str, str] = Depends(require_owner_headers),
 ) -> dict[str, Any]:
     tenant_id, conversation_hash = owner
+    if (body.tenant_id and body.tenant_id != tenant_id) or (
+        body.conversation_hash and body.conversation_hash != conversation_hash
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail={"source": "relay", "code": "OWNER_SCOPE_MISMATCH", "message": "Body tenant/conversation does not match owner headers"},
+        )
     try:
         return await _data_plane(request).slice(
-            tenant_id=body.tenant_id or tenant_id,
-            conversation_hash=body.conversation_hash or conversation_hash,
+            tenant_id=tenant_id,
+            conversation_hash=conversation_hash,
             material_id=material_id,
             unit_ids=body.unit_ids,
             section_ids=body.section_ids,
@@ -885,6 +990,11 @@ async def get_material(
     owner: tuple[str, str] = Depends(require_owner_headers),
 ) -> MaterialResponse:
     tenant_id, conversation_hash = owner
+    await _data_plane(request).reconcile_material_if_needed(
+        material_id=material_id,
+        tenant_id=tenant_id,
+        conversation_hash=conversation_hash,
+    )
     row = await _repo(request).get_material(
         material_id, tenant_id=tenant_id, conversation_hash=conversation_hash
     )

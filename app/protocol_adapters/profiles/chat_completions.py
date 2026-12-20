@@ -234,7 +234,7 @@ class ChatCompletionsV2Adapter:
                         begin, end = source_markers(material_id, filename, upgraded=normalization_active())
                         out_parts.append({"type": "text", "text": f"{begin}\n{data.decode('utf-8', errors='strict')}\n{end}"})
                     elif mime.startswith("image/"):
-                        if allowed_modalities and "image" not in allowed_modalities:
+                        if not allowed_modalities or "image" not in allowed_modalities:
                             raise ProviderRequestError("MATERIAL_MODALITY_UNSUPPORTED", f"Model does not allow image ({filename})")
                         data = resolved.data or b""
                         if not data:

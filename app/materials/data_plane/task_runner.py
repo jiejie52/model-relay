@@ -14,10 +14,11 @@ from typing import Any
 from app.config import Settings
 from app.core.idempotency import stable_hash
 from app.materials.data_plane.materializer.engine import MaterializerEngine
+from app.materials.data_plane.naming import scoped_object_id
 from app.materials.data_plane.parsing.base import parse_document_bytes
 from app.materials.data_plane.parsing.integrity import ParseValidationError
 from app.observability import error as log_error, info as log_info, warning as log_warning
-from app.persistence.object_storage import ObjectLocation, StorageRegistry
+from app.persistence.object_storage import ObjectIntegrityError, ObjectLocation, StorageRegistry
 from app.storage_paths import (
     material_derived_visual_key,
     material_ir_sequence_key,
@@ -103,7 +104,10 @@ class MaterialCpuPool:
             self._executor = None
             self._inflight = 0
         if executor is not None:
-            executor.shutdown(wait=wait)
+            shutdown_kwargs: dict[str, Any] = {"wait": wait}
+            if not wait and "cancel_futures" in inspect.signature(executor.shutdown).parameters:
+                shutdown_kwargs["cancel_futures"] = True
+            executor.shutdown(**shutdown_kwargs)
             log_info(logger, "material_cpu_pool_shutdown", wait=wait)
 
 
@@ -128,10 +132,9 @@ class MaterialTaskRunner:
         lease_epoch = int(task["lease_epoch"])
         task_type = str(task["task_type"])
         stop_heartbeat = asyncio.Event()
-        lease_lost = False
+        lease_lost_event = asyncio.Event()
 
         async def _heartbeat() -> None:
-            nonlocal lease_lost
             interval = float(self.settings.material_task_heartbeat_seconds)
             while not stop_heartbeat.is_set():
                 try:
@@ -145,21 +148,40 @@ class MaterialTaskRunner:
                         lease_seconds=int(self.settings.material_task_lease_seconds),
                     )
                     if not ok:
-                        lease_lost = True
+                        lease_lost_event.set()
                         log_warning(logger, "material_task_lease_lost", task_id=task_id, worker_id=worker_id, lease_epoch=lease_epoch)
                         return
 
         hb_task = asyncio.create_task(_heartbeat(), name=f"mat_hb:{task_id}")
+        started_mono = time.monotonic()
         try:
             if task_type == "parse_source":
-                summary, source_patch = await self._execute_parse_source(task)
+                log_info(
+                    logger,
+                    "material_parse_started",
+                    task_id=task_id,
+                    source_material_id=task.get("source_material_id"),
+                    execution_mode=task.get("execution_mode"),
+                )
+                parse_timeout = max(5.0, float(self.settings.material_parse_timeout_seconds))
+                try:
+                    summary, source_patch = await asyncio.wait_for(
+                        self._execute_parse_source(task),
+                        timeout=parse_timeout,
+                    )
+                except asyncio.TimeoutError as exc:
+                    raise ParseValidationError(
+                        "MATERIAL_PARSE_TIMEOUT",
+                        f"Material parse exceeded {parse_timeout:.1f}s timeout",
+                        status_code=504,
+                    ) from exc
             elif task_type == "materialize_recipe":
-                summary = await self._execute_materialize_recipe(task)
+                summary = await self._execute_materialize_recipe(task, lease_lost_event=lease_lost_event)
                 source_patch = None
             else:
                 raise ParseValidationError("MATERIAL_TASK_TYPE_UNSUPPORTED", f"Unsupported material task_type: {task_type}", status_code=422)
 
-            if lease_lost:
+            if lease_lost_event.is_set():
                 raise RuntimeError("Material task lease was lost prior to completion")
 
             committed = await self.repo.complete_material_task_v1(
@@ -171,29 +193,67 @@ class MaterialTaskRunner:
             )
             if not committed:
                 raise RuntimeError("Material task completion rejected by execution fence")
+            if task_type == "parse_source":
+                log_info(
+                    logger,
+                    "material_parse_completed",
+                    task_id=task_id,
+                    source_material_id=task.get("source_material_id"),
+                    duration_ms=int((time.monotonic() - started_mono) * 1000),
+                    derived_visual_count=summary.get("derived_visual_count"),
+                )
             return summary
         except asyncio.CancelledError:
             raise
         except ParseValidationError as exc:
-            err_payload = {"code": exc.code, "message": exc.message, "status_code": exc.status_code}
+            err_payload = {
+                "code": exc.code,
+                "message": exc.message,
+                "status_code": exc.status_code,
+                "source": "relay_data_plane",
+            }
+            if task_type == "parse_source":
+                log_warning(
+                    logger,
+                    "material_parse_failed",
+                    task_id=task_id,
+                    source_material_id=task.get("source_material_id"),
+                    error_code=exc.code,
+                    status_code=exc.status_code,
+                )
             retryable = exc.code == "MATERIAL_CPU_POOL_BROKEN" and str(task.get("execution_mode")) == "async"
-            await self.repo.fail_material_task_v1(
-                task_id=task_id,
-                worker_id=worker_id,
-                lease_epoch=lease_epoch,
-                error=err_payload,
-                retryable=retryable,
-            )
+            if not lease_lost_event.is_set():
+                await self.repo.fail_material_task_v1(
+                    task_id=task_id,
+                    worker_id=worker_id,
+                    lease_epoch=lease_epoch,
+                    error=err_payload,
+                    retryable=retryable,
+                )
             raise
         except Exception as exc:
-            err_payload = {"code": "MATERIAL_TASK_EXECUTION_FAILED", "message": str(exc)[:300]}
-            await self.repo.fail_material_task_v1(
-                task_id=task_id,
-                worker_id=worker_id,
-                lease_epoch=lease_epoch,
-                error=err_payload,
-                retryable=str(task.get("execution_mode")) == "async",
-            )
+            err_payload = {
+                "code": "MATERIAL_TASK_EXECUTION_FAILED",
+                "message": str(exc)[:300],
+                "source": "relay_data_plane",
+            }
+            if task_type == "parse_source":
+                log_error(
+                    logger,
+                    "material_parse_failed",
+                    task_id=task_id,
+                    source_material_id=task.get("source_material_id"),
+                    error_code="MATERIAL_TASK_EXECUTION_FAILED",
+                    exc_info=True,
+                )
+            if not lease_lost_event.is_set():
+                await self.repo.fail_material_task_v1(
+                    task_id=task_id,
+                    worker_id=worker_id,
+                    lease_epoch=lease_epoch,
+                    error=err_payload,
+                    retryable=str(task.get("execution_mode")) == "async",
+                )
             raise
         finally:
             stop_heartbeat.set()
@@ -227,14 +287,56 @@ class MaterialTaskRunner:
             raise ParseValidationError("SOURCE_OBJECT_MISSING", "Source object record missing", status_code=404)
 
         loc = ObjectLocation(storage_id=obj["storage_id"], bucket=obj["bucket"], key=obj["object_key"])
-        raw_bytes = await self.storage.get(loc.storage_id).get_bytes(loc)
+        try:
+            raw_bytes = await self.storage.get(loc.storage_id).read_verified_bytes(
+                loc,
+                expected_sha256=str(obj.get("sha256") or ""),
+            )
+        except ObjectIntegrityError as exc:
+            raise ParseValidationError(
+                "MATERIAL_INTEGRITY_MISMATCH",
+                str(exc),
+                status_code=500,
+            ) from exc
 
+        caller_opts = dict(input_spec.get("parse_options") or {})
+        server_max_visuals = int(self.settings.material_max_visuals_per_source)
+        req_max_visuals = caller_opts.get("max_visuals_per_source")
+        if req_max_visuals is None:
+            effective_max_visuals = server_max_visuals
+        else:
+            req_vis_int = max(0, int(req_max_visuals))
+            if server_max_visuals <= 0:
+                effective_max_visuals = min(req_vis_int, 2048) if req_vis_int > 0 else 0
+            else:
+                effective_max_visuals = (
+                    min(req_vis_int, server_max_visuals)
+                    if req_vis_int > 0
+                    else server_max_visuals
+                )
+        effective_zip_ratio = min(
+            max(1.0, float(caller_opts.get("max_zip_ratio") or self.settings.material_docx_max_zip_ratio)),
+            float(self.settings.material_docx_max_zip_ratio),
+        )
+        effective_uncompressed = min(
+            max(1024 * 1024, int(caller_opts.get("max_uncompressed_bytes") or self.settings.material_docx_max_uncompressed_bytes)),
+            int(self.settings.material_docx_max_uncompressed_bytes),
+        )
+        effective_chart_dpi = max(
+            72,
+            min(
+                int(caller_opts.get("chart_dpi") or self.settings.material_chart_dpi),
+                min(300, int(self.settings.material_chart_dpi)),
+            ),
+        )
+        effective_preview_chars = max(50, min(int(caller_opts.get("preview_max_chars") or 200), 1000))
         parse_options = {
-            **dict(input_spec.get("parse_options") or {}),
-            "max_visuals_per_source": int(self.settings.material_max_visuals_per_source),
-            "max_zip_ratio": float(self.settings.material_docx_max_zip_ratio),
-            "max_uncompressed_bytes": int(self.settings.material_docx_max_uncompressed_bytes),
-            "chart_dpi": int(self.settings.material_chart_dpi),
+            **caller_opts,
+            "max_visuals_per_source": effective_max_visuals,
+            "max_zip_ratio": effective_zip_ratio,
+            "max_uncompressed_bytes": effective_uncompressed,
+            "chart_dpi": effective_chart_dpi,
+            "preview_max_chars": effective_preview_chars,
         }
         parsed = await self.cpu_pool.run(
             parse_document_bytes,
@@ -258,7 +360,14 @@ class MaterialTaskRunner:
         hosted_visuals: list[dict[str, Any]] = []
 
         for idx, vis in enumerate(parsed.derived_visuals):
-            vis_obj_id = f"obj_vis_{vis.sha256[:32]}"
+            vis_obj_id = scoped_object_id(
+                "vis",
+                tenant_id=tenant_id,
+                conversation_hash=conversation_hash,
+                owner_scope_id=source_material_id,
+                content_sha256=vis.sha256,
+                variant=vis.source_ref,
+            )
             vis_filename = f"{vis.asset_id}{vis.extension}"
             vis_key = material_derived_visual_key(self.settings, tenant_id, conversation_hash, vis_obj_id, vis_filename)
             vis_loc = await backend.put_bytes(vis_key, vis.data, content_type=vis.content_type)
@@ -283,7 +392,7 @@ class MaterialTaskRunner:
             vis_idempotency = f"derived_visual:{source_material_id}:{vis.source_ref}:{vis.sha256[:16]}"
             vis_meta = {
                 "_relay_material_intent": {
-                    "purpose": "inference_input",
+                    "purpose": "archive",
                     "internal_role": "visual_child",
                 },
                 "_relay_visual_child": {
@@ -373,7 +482,13 @@ class MaterialTaskRunner:
             "\n".join(json.dumps(u, ensure_ascii=False, separators=(",", ":")) for u in parsed.ir_sequence_lines) + "\n"
         ).encode("utf-8")
         ir_seq_sha = hashlib.sha256(ir_seq_bytes).hexdigest()
-        ir_seq_obj_id = f"obj_irseq_{ir_seq_sha[:32]}"
+        ir_seq_obj_id = scoped_object_id(
+            "irseq",
+            tenant_id=tenant_id,
+            conversation_hash=conversation_hash,
+            owner_scope_id=source_material_id,
+            content_sha256=ir_seq_sha,
+        )
         ir_seq_loc = await backend.put_bytes(
             material_ir_sequence_key(self.settings, tenant_id, conversation_hash, ir_seq_obj_id),
             ir_seq_bytes,
@@ -396,7 +511,13 @@ class MaterialTaskRunner:
 
         ir_struct_bytes = json.dumps(parsed.ir_structure, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         ir_struct_sha = hashlib.sha256(ir_struct_bytes).hexdigest()
-        ir_struct_obj_id = f"obj_irstruct_{ir_struct_sha[:32]}"
+        ir_struct_obj_id = scoped_object_id(
+            "irstruct",
+            tenant_id=tenant_id,
+            conversation_hash=conversation_hash,
+            owner_scope_id=source_material_id,
+            content_sha256=ir_struct_sha,
+        )
         ir_struct_loc = await backend.put_bytes(
             material_ir_structure_key(self.settings, tenant_id, conversation_hash, ir_struct_obj_id),
             ir_struct_bytes,
@@ -425,7 +546,13 @@ class MaterialTaskRunner:
         }
         manifest_bytes = json.dumps(manifest_payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         manifest_sha = hashlib.sha256(manifest_bytes).hexdigest()
-        manifest_obj_id = f"obj_manifest_{manifest_sha[:32]}"
+        manifest_obj_id = scoped_object_id(
+            "manifest",
+            tenant_id=tenant_id,
+            conversation_hash=conversation_hash,
+            owner_scope_id=source_material_id,
+            content_sha256=manifest_sha,
+        )
         manifest_loc = await backend.put_bytes(
             material_manifest_key(self.settings, tenant_id, conversation_hash, manifest_obj_id),
             manifest_bytes,
@@ -446,6 +573,8 @@ class MaterialTaskRunner:
             }
         )
 
+        referenced_visual_ids = [str(v["material_id"]) for v in hosted_visuals]
+        declared_modalities = ["text", "image"] if referenced_visual_ids else ["text"]
         summary = {
             "source_material_id": source_material_id,
             "parser_version": parsed.parser_version,
@@ -455,23 +584,36 @@ class MaterialTaskRunner:
             "stats": parsed.manifest.get("stats") or {},
             "derived_visual_count": len(hosted_visuals),
             "derived_visuals": hosted_visuals,
+            "declared_modalities": declared_modalities,
+            "referenced_visual_material_ids": referenced_visual_ids,
             "warnings": parsed.manifest.get("warnings") or [],
         }
         source_patch = {
             "parse_status": "ready",
+            "parse_execution": str(mat.get("parse_execution") or task.get("execution_mode") or "async"),
+            "parse_task_id": str(task["id"]),
             "parser_version": parsed.parser_version,
             "manifest_object_id": manifest_obj_id,
             "ir_sequence_object_id": ir_seq_obj_id,
             "ir_structure_object_id": ir_struct_obj_id,
+            "declared_modalities": declared_modalities,
+            "referenced_visual_material_ids": referenced_visual_ids,
+            "parse_error": None,
             "parsed_at": now_iso,
         }
         return summary, source_patch
 
-    async def _execute_materialize_recipe(self, task: dict[str, Any]) -> dict[str, Any]:
+    async def _execute_materialize_recipe(
+        self,
+        task: dict[str, Any],
+        *,
+        lease_lost_event: asyncio.Event | None = None,
+    ) -> dict[str, Any]:
         input_spec = dict(task.get("input_spec") or {})
         recipe = dict(input_spec.get("recipe") or {})
         return await self.materializer.materialize(
             tenant_id=str(task["tenant_id"]),
             conversation_hash=str(task["conversation_hash"]),
             recipe=recipe,
+            lease_lost_event=lease_lost_event,
         )

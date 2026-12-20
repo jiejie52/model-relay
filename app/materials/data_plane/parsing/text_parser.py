@@ -5,10 +5,12 @@ import re
 from typing import Any
 
 from app.materials.data_plane.parsing.base import ParsedDocumentResult
+from app.materials.data_plane.parsing.integrity import build_head_tail_previews, compute_ir_integrity
 
-PARSER_VERSION = "text-ir/1.0"
+PARSER_VERSION = "text-ir/1.1"
 _HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
 _DEFAULT_UNIT_TARGET_CHARS = 4000
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[。！？.!?;；\n])\s*")
 
 
 def _decode_text(raw_bytes: bytes) -> tuple[str, list[dict[str, Any]]]:
@@ -16,13 +18,37 @@ def _decode_text(raw_bytes: bytes) -> tuple[str, list[dict[str, Any]]]:
     for encoding in ("utf-8-sig", "utf-8", "gb18030"):
         try:
             text = raw_bytes.decode(encoding)
-            if encoding != "utf-8" and encoding != "utf-8-sig":
-                warnings.append({"code": "TEXT_LEGACY_ENCODING_DECODED", "encoding": encoding})
+            if encoding not in {"utf-8", "utf-8-sig"}:
+                warnings.append({"code": "TEXT_LEGACY_ENCODING_DECODED", "encoding": encoding, "message": f"Decoded text using {encoding}"})
             return text, warnings
         except UnicodeDecodeError:
             continue
-    warnings.append({"code": "TEXT_LOSSY_UTF8_DECODE"})
+    warnings.append({"code": "ENCODING_REPLACEMENT", "message": "Invalid byte sequences replaced during UTF-8 decode"})
     return raw_bytes.decode("utf-8", errors="replace"), warnings
+
+
+def _split_long_paragraph(body: str, limit: int) -> list[str]:
+    if len(body) <= limit:
+        return [body]
+    parts = [p for p in _SENTENCE_SPLIT_RE.split(body) if p]
+    out: list[str] = []
+    cur = ""
+    for p in parts:
+        if len(p) > limit:
+            if cur:
+                out.append(cur)
+                cur = ""
+            for i in range(0, len(p), limit):
+                out.append(p[i : i + limit])
+            continue
+        if cur and len(cur) + len(p) + 1 > limit:
+            out.append(cur)
+            cur = p
+        else:
+            cur = f"{cur}{p}" if not cur else f"{cur} {p}"
+    if cur:
+        out.append(cur)
+    return out or [body]
 
 
 def parse_text_bytes(
@@ -34,7 +60,8 @@ def parse_text_bytes(
     options: dict[str, Any] | None = None,
 ) -> ParsedDocumentResult:
     opts = dict(options or {})
-    unit_target_chars = max(500, min(int(opts.get("text_unit_target_chars") or _DEFAULT_UNIT_TARGET_CHARS), 32000))
+    unit_target_chars = max(500, min(int(opts.get("text_unit_target_chars") or _DEFAULT_UNIT_TARGET_CHARS), 8000))
+    preview_max_chars = max(0, min(int(opts.get("preview_max_chars") if opts.get("preview_max_chars") is not None else 2000), 4000))
     text, warnings = _decode_text(raw_bytes)
     text = text.replace("\r\n", "\n").replace("\r", "\n")
     sha256 = hashlib.sha256(raw_bytes).hexdigest()
@@ -48,18 +75,23 @@ def parse_text_bytes(
     section_stack: list[str] = []
     active_section_id = "SEC0000"
     sec_counter = 0
+    block_counter = 90000
 
     def emit(kind: str, body: str, *, line_start: int, line_end: int, heading_level: int | None = None) -> None:
+        nonlocal block_counter
+        block_counter += 1
         idx = len(units)
         uid = f"U{idx + 1:05d}"
-        source_ref = f"line:{line_start}-{line_end}"
-        tagged = f"[{fname}#{source_ref}]\n{body}"
+        block_id = f"B{block_counter}"
+        source_ref = block_id
+        tagged = f"[{fname}#{block_id} line:{line_start}-{line_end}]\n{body}"
         unit_obj = {
             "unit_id": uid,
             "unit_index": idx,
             "kind": kind,
             "scope": "body",
             "source_ref": source_ref,
+            "locator": {"line_start": line_start, "line_end": line_end},
             "section_id": active_section_id,
             "section_path": list(section_stack),
             "heading_level": heading_level,
@@ -90,7 +122,8 @@ def parse_text_bytes(
         nonlocal buf_lines, buf_chars
         joined = "\n".join(buf_lines).strip()
         if joined:
-            emit("paragraph", joined, line_start=buf_start, line_end=end_line)
+            for chunk in _split_long_paragraph(joined, max(unit_target_chars, 8000)):
+                emit("paragraph", chunk, line_start=buf_start, line_end=end_line)
         buf_lines = []
         buf_chars = 0
 
@@ -109,9 +142,11 @@ def parse_text_bytes(
             section_stack.append(title[:180])
             sec_counter += 1
             active_section_id = f"SEC{sec_counter:04d}"
+            outline_idx = len(outline)
             outline.append(
                 {
                     "section_id": active_section_id,
+                    "block_id": f"B{block_counter + 1}",
                     "title": title[:180],
                     "level": level,
                     "start_unit_index": len(units),
@@ -119,6 +154,7 @@ def parse_text_bytes(
                 }
             )
             emit("heading", line, line_start=line_no, line_end=line_no, heading_level=level)
+            outline[outline_idx]["source_ref"] = units[-1]["source_ref"]
             buf_start = line_no + 1
             continue
 
@@ -133,6 +169,12 @@ def parse_text_bytes(
     flush_buf(len(lines))
 
     total_chars = sum(int(u.get("char_count") or 0) for u in units)
+    completeness = {
+        "text": {"support": "complete", "detected_count": len(units), "status": "complete" if units else "not_present"},
+        "headings": {"support": "complete" if is_markdown else "not_applicable", "detected_count": sec_counter, "status": "complete" if sec_counter else "not_present"},
+    }
+    integrity = compute_ir_integrity(units, completeness=completeness)
+    head_preview, tail_preview = build_head_tail_previews(units, preview_max_chars=preview_max_chars)
     manifest = {
         "schema_version": "relay-material-manifest/1",
         "parser_version": PARSER_VERSION,
@@ -141,6 +183,10 @@ def parse_text_bytes(
         "filename": fname,
         "content_type": content_type,
         "source_sha256": sha256,
+        "char_count": total_chars,
+        "estimated_tokens": max(1, total_chars // 2),
+        "head_preview": head_preview,
+        "tail_preview": tail_preview,
         "stats": {
             "heading": sec_counter,
             "paragraph": max(0, len(units) - sec_counter),
@@ -149,6 +195,8 @@ def parse_text_bytes(
             "visual_count": 0,
             "table_count": 0,
         },
+        "completeness": completeness,
+        "integrity": integrity,
         "outline": outline,
         "tables_index": [],
         "visuals_index": [],

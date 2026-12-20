@@ -132,6 +132,11 @@ class SessionManager:
             conversation_hash=body.conversation_hash,
             route=route,
             snapshot=material_snapshot,
+            session=(
+                {"metadata": {"_relay_material_placement": {"contract_version": "material-placement/2"}}}
+                if settings.material_placement_mode == "legacy_v1"
+                else None
+            ),
         )
 
         if any(str(key).startswith("_relay_") for key in body.metadata):

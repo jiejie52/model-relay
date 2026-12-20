@@ -12,7 +12,7 @@ RequestContextPolicy = Literal["conversation", "explicit", "session_materials_on
 ExecutionMode = Literal["sync", "async"]
 MaterialPurpose = Literal["inference_input", "archive", "source_document"]
 ParseMode = Literal["none", "structured_ir"]
-ParseExecution = Literal["sync", "async"]
+ParseExecution = Literal["auto", "sync", "async"]
 CacheMode = Literal["off", "auto", "on"]
 CacheMechanismPreference = Literal["auto", "implicit_prefix", "stateful_resource"]
 
@@ -220,7 +220,8 @@ class MaterialCreateJSON(BaseModel):
     model: str | None = Field(default=None, max_length=200)
     purpose: MaterialPurpose = "inference_input"
     parse_mode: ParseMode = "none"
-    parse_execution: ParseExecution = "async"
+    parse_execution: ParseExecution = "auto"
+    preview_max_chars: int = Field(default=2000, ge=0, le=4000)
     parse_options: dict[str, Any] = Field(default_factory=dict)
     # Legacy compatibility hint only. RouteResolver remains authoritative.
     target_connection_id: str | None = Field(default=None, max_length=120)
@@ -288,23 +289,25 @@ class MaterialResponse(BaseModel):
     ordinal: int | None = None
     material_kind: str = "atomic"
     parse_mode: str = "none"
+    parse_execution: str = "none"
     parse_status: str = "none"
     parse_task_id: str | None = None
     manifest_object_id: str | None = None
     recipe_sha256: str | None = None
+    parse_error: dict[str, Any] | None = None
     created_at: datetime | None = None
 
 
 class MaterialMaterializeRequest(BaseModel):
-    tenant_id: str = Field(min_length=1, max_length=200)
-    conversation_hash: str = Field(min_length=1, max_length=256)
+    tenant_id: str | None = Field(default=None, max_length=200)
+    conversation_hash: str | None = Field(default=None, max_length=256)
     execution_mode: ExecutionMode = "sync"
     recipe: dict[str, Any]
 
 
 class MaterialScanRequest(BaseModel):
-    tenant_id: str = Field(min_length=1, max_length=200)
-    conversation_hash: str = Field(min_length=1, max_length=256)
+    tenant_id: str | None = Field(default=None, max_length=200)
+    conversation_hash: str | None = Field(default=None, max_length=256)
     material_ids: list[str] = Field(min_length=1, max_length=32)
     patterns: list[str] = Field(min_length=1, max_length=16)
     case_sensitive: bool = False

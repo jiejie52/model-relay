@@ -29,9 +29,11 @@ class MaterialPrefetchCache:
     bytes_by_object_id: dict[str, bytes] = field(default_factory=dict)
     verified_object_ids: set[str] = field(default_factory=set)
     remaining_reads_by_object_id: dict[str, int] | None = None
+    sealed_for_dispatch: bool = False
 
     def arm_single_dispatch_budget(self, object_read_counts: dict[str, int]) -> None:
         """Enable post-seal per-object eviction once expected reads finish."""
+        self.sealed_for_dispatch = True
         self.remaining_reads_by_object_id = {
             oid: count
             for oid, count in object_read_counts.items()
@@ -43,6 +45,7 @@ class MaterialPrefetchCache:
         self.bytes_by_object_id.clear()
         self.verified_object_ids.clear()
         self.remaining_reads_by_object_id = None
+        self.sealed_for_dispatch = False
 
 
 _ACTIVE_IO_CACHE: ContextVar[MaterialPrefetchCache | None] = ContextVar(
@@ -176,6 +179,8 @@ class MaterialResolver:
             if conversation_hash and obj.get("conversation_hash") and str(obj["conversation_hash"]) != conversation_hash:
                 return None
             return obj
+        if cache is not None and cache.sealed_for_dispatch:
+            return None
         obj = await self.repo.get_object(
             oid,
             tenant_id=tenant_id,
@@ -255,6 +260,13 @@ class MaterialResolver:
                 continue
             if str(binding.get("external_uri") or "").startswith("ms://"):
                 continue
+            if binding.get("projection_object_id"):
+                proj_oid = str(binding["projection_object_id"])
+                meta_object_ids.append(proj_oid)
+                if binding.get("object_id"):
+                    meta_object_ids.append(str(binding["object_id"]))
+                byte_targets.append((owner_key, proj_oid, binding.get("projection_sha256")))
+                continue
             if purpose == "file-extract":
                 meta = binding.get("metadata") if isinstance(binding.get("metadata"), dict) else {}
                 ext_oid = meta.get("extraction_object_id")
@@ -262,13 +274,6 @@ class MaterialResolver:
                     soid = str(ext_oid)
                     meta_object_ids.append(soid)
                     byte_targets.append((owner_key, soid, meta.get("extraction_sha256")))
-                continue
-            if binding.get("projection_object_id"):
-                proj_oid = str(binding["projection_object_id"])
-                meta_object_ids.append(proj_oid)
-                if binding.get("object_id"):
-                    meta_object_ids.append(str(binding["object_id"]))
-                byte_targets.append((owner_key, proj_oid, binding.get("projection_sha256")))
                 continue
 
             oid = (
@@ -312,7 +317,10 @@ class MaterialResolver:
                 continue
             obj = cache.objects_by_id.get(oid)
             if obj is None:
-                continue
+                raise ProviderRequestError(
+                    "MATERIAL_OBJECT_MISSING",
+                    f"Required material object metadata missing during pre-dispatch prefetch: {oid}",
+                )
             seen_oids.add(oid)
             dedup_byte_items.append((owner_key, obj, expected_sha))
 
@@ -466,6 +474,13 @@ class MaterialResolver:
                     return cache.bytes_by_object_id.pop(oid)
                 cache.remaining_reads_by_object_id[oid] = remaining
             return cache.bytes_by_object_id[oid]
+        if cache is not None and cache.sealed_for_dispatch:
+            from app.protocol_adapters.base import ProviderRequestError
+
+            raise ProviderRequestError(
+                "POST_SEAL_STORAGE_READ_FORBIDDEN",
+                f"Post-seal object storage read forbidden for uncached object {oid}",
+            )
         location = ObjectLocation(
             storage_id=obj["storage_id"],
             bucket=obj["bucket"],

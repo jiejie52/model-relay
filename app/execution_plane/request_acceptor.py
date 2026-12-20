@@ -344,7 +344,19 @@ class RequestAcceptor:
                 effective_wire_protocol = "gemini_native"
         mode = settings.material_placement_mode
         material_snapshot = None
-        if placement_enabled(session, placement_profile, mode):
+        has_composite_material = False
+        if effective_material_ids:
+            material_snapshot = await prefetch_materials_for_validation(
+                services,
+                material_ids=effective_material_ids,
+                tenant_id=tenant_id,
+                conversation_hash=conversation_hash,
+            )
+            has_composite_material = any(
+                (material_snapshot.materials_by_id.get(str(mid)) or {}).get("material_kind") == "multimodal_sequence"
+                for mid in effective_material_ids
+            )
+        if placement_enabled(session, placement_profile, mode, has_composite_material=has_composite_material):
             artifacts = ExecutionArtifacts(repo, services.storage, settings)
             placement_history = (await artifacts.load_json(session["history_object_id"],
                 tenant_id=tenant_id, conversation_hash=conversation_hash)) if session.get("history_object_id") else []
@@ -352,23 +364,29 @@ class RequestAcceptor:
             if not isinstance(ledger, list) or any(not isinstance(o, dict) or not isinstance(o.get("material_id"), str) for o in ledger):
                 raise ExecutionRequestError(409, {"code": "HISTORY_MATERIAL_OCCURRENCE_CORRUPTED"})
             check_ids = list(dict.fromkeys(effective_material_ids + [o["material_id"] for o in ledger]))
-            material_snapshot = await prefetch_materials_for_validation(
-                services,
-                material_ids=check_ids,
-                tenant_id=tenant_id,
-                conversation_hash=conversation_hash,
-            )
+            if any(mid not in (material_snapshot.materials_by_id if material_snapshot else {}) for mid in check_ids):
+                material_snapshot = await prefetch_materials_for_validation(
+                    services,
+                    material_ids=check_ids,
+                    tenant_id=tenant_id,
+                    conversation_hash=conversation_hash,
+                )
             canonical_rows = [
                 material_snapshot.materials_by_id[str(mid)]
                 for mid in check_ids
-                if str(mid) in material_snapshot.materials_by_id
+                if material_snapshot is not None and str(mid) in material_snapshot.materials_by_id
             ]
+            reuse_active = (
+                placement_profile.get("supports_native_history_material_reuse") is True
+                and session.get("context_policy") == "conversation"
+                and session.get("history_mode", "cumulative") != "ephemeral_turn"
+            )
             try:
                 placement_plan = plan_effective_materials(session=session, explicit_material_ids=body.material_ids,
                     history=placement_history, profile=placement_profile, material_rows=canonical_rows,
                     context_policy=request_policy,
-                    deduplicate_auto=model_history_visible and mode not in {"legacy_v1", "shadow"},
-                    model_history_visible=model_history_visible,
+                    deduplicate_auto=model_history_visible and reuse_active and mode not in {"legacy_v1", "shadow"},
+                    model_history_visible=model_history_visible and reuse_active,
                     safety_seconds=settings.historical_material_safety_seconds).canonical()
             except MaterialPlacementError as exc:
                 raise ExecutionRequestError(409, {"code": exc.code}) from exc
@@ -452,7 +470,18 @@ class RequestAcceptor:
             if not material or material.get("status") in {"failed", "deleted", "reupload_required", "receiving", "binding"}:
                 raise ExecutionRequestError(status_code=409, detail=f"Material is not usable: {material_id}")
             material_rows.append(material)
-            material_hashes[material_id] = str(material.get("sha256") or "")
+            if material.get("material_kind") == "multimodal_sequence":
+                from app.execution_plane.acceptance_support import _composite_visual_ids
+                child_hashes = [
+                    [cid, str((material_snapshot.materials_by_id.get(cid) or {}).get("sha256") or "")]
+                    for cid in _composite_visual_ids(material)
+                ]
+                material_hashes[material_id] = stable_hash({
+                    "sha256": str(material.get("sha256") or ""),
+                    "children": child_hashes,
+                })
+            else:
+                material_hashes[material_id] = str(material.get("sha256") or "")
             raw_size = material.get("actual_size")
             if raw_size is None:
                 raw_size = material.get("size_bytes")
@@ -774,6 +803,7 @@ class RequestAcceptor:
                 snapshot=plan_seed,
                 session=visible_session,
                 material_rows=material_rows,
+                materials_by_id=(material_snapshot.materials_by_id if material_snapshot is not None else None),
                 history_identity=history_identity if model_history_visible else None,
                 history=visible_history,
             )

@@ -16,11 +16,29 @@ def _content_hash(value: Any) -> str:
     return stable_hash(value)
 
 
+def _composite_children_identity(row: dict[str, Any], materials_by_id: dict[str, dict[str, Any]]) -> list[list[str]]:
+    raw_ids = row.get("referenced_visual_material_ids")
+    if not (isinstance(raw_ids, list) and raw_ids):
+        meta = row.get("metadata") if isinstance(row.get("metadata"), dict) else {}
+        dp = meta.get("_relay_material_data_plane") if isinstance(meta.get("_relay_material_data_plane"), dict) else {}
+        raw_ids = dp.get("visual_material_ids") or ()
+    children: list[list[str]] = []
+    for raw_cid in raw_ids:
+        cid = str(raw_cid or "")
+        if not cid:
+            continue
+        crow = materials_by_id.get(cid)
+        csha = str((crow or {}).get("sha256") or "")
+        children.append([cid, csha])
+    return children
+
+
 def build_context_plan(
     *,
     snapshot: dict[str, Any],
     session: dict[str, Any],
     material_rows: list[dict[str, Any]],
+    materials_by_id: dict[str, dict[str, Any]] | None = None,
     history_identity: dict[str, Any] | None = None,
     history: list[dict[str, Any]] | None = None,
     continuation_topology: dict[str, Any] | None = None,
@@ -67,6 +85,10 @@ def build_context_plan(
                              "dependency_ids": []})
             ordinal += 1
 
+    by_id = dict(materials_by_id or {})
+    for r in material_rows:
+        if r.get("id"):
+            by_id.setdefault(str(r["id"]), r)
     session_materials = {
         str(x) for x in (session.get("material_manifest") or []) if str(x)
     }
@@ -74,6 +96,8 @@ def build_context_plan(
         material_id = str(row.get("id") or "")
         if not material_id:
             continue
+        is_composite = row.get("material_kind") == "multimodal_sequence"
+        composite_children = _composite_children_identity(row, by_id) if is_composite else []
         segments.append(
             {
                 "segment_id": f"seg-{ordinal}",
@@ -81,7 +105,11 @@ def build_context_plan(
                 **({"material_cache_class": material_cache_class(row.get("content_type"))} if upgraded else {}),
                 "role": "user_material",
                 "source_ref": material_id,
-                "canonical_content_hash": str(row.get("sha256") or ""),
+                "canonical_content_hash": (
+                    stable_hash({"sha256": str(row.get("sha256") or ""), "children": composite_children})
+                    if is_composite and composite_children
+                    else str(row.get("sha256") or "")
+                ),
                 "material_representation_digest": stable_hash(
                     {
                         "filename": row.get("filename"),
@@ -91,8 +119,9 @@ def build_context_plan(
                             {
                                 "material_kind": row.get("material_kind"),
                                 "composite_object_id": row.get("composite_object_id"),
+                                **({"children": composite_children} if composite_children else {}),
                             }
-                            if row.get("material_kind") == "multimodal_sequence"
+                            if is_composite
                             else {}
                         ),
                     }
@@ -101,7 +130,7 @@ def build_context_plan(
                 "stability": "session_stable" if material_id in session_materials else "request_stable",
                 "sensitivity": "inherit",
                 "semantic_boundary": "material_occurrence",
-                "dependency_ids": [material_id],
+                "dependency_ids": [material_id, *(cid for cid, _ in composite_children)],
             }
         )
         ordinal += 1

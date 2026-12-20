@@ -176,7 +176,7 @@ class ProtocolProfileSpec:
             **({"supports_native_history_material_reuse": True,
                 "history_material_part_kinds": list(self.history_material_part_kinds)}
                if self.supports_native_history_material_reuse else {}),
-            **({"supports_composite_multimodal_sequence": True,
+            **({"supports_composite_multimodal_sequence": bool(self.supports_composite_multimodal_sequence),
                 "supported_material_placement_versions": list(self.supported_material_placement_versions),
                 "composite_interleaved_part_kinds": list(self.composite_interleaved_part_kinds)}
                if self.supports_composite_multimodal_sequence or "material-placement/3" in self.supported_material_placement_versions else {}),

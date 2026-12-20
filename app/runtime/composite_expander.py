@@ -2,14 +2,19 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 from typing import Any
 
 from app.config import Settings
 from app.materials.data_plane.materializer.composite import validate_composite_payload
+from app.materials.data_plane.parsing.integrity import ParseValidationError
 from app.materials.resolver import current_material_io_cache
+from app.observability import info as log_info
 from app.persistence.object_storage import ObjectLocation, StorageRegistry
 from app.protocol_adapters.base import ProviderRequestError
 from app.v2_repository import RelayV2Repository
+
+logger = logging.getLogger("model-relay-runtime")
 
 
 async def expand_for_state(
@@ -57,9 +62,11 @@ async def expand_for_state(
         row = materials_by_id.get(mid)
         if not row:
             raise ProviderRequestError("MATERIAL_NOT_FOUND", f"Frozen material {mid} not found")
+        if row.get("status") in {"deleted", "failed", "reupload_required", "receiving", "binding"}:
+            raise ProviderRequestError("MATERIAL_NOT_USABLE", f"Frozen material {mid} is in status {row.get('status')}")
         if row.get("material_kind") == "source_document":
             raise ProviderRequestError(
-                "SOURCE_DOCUMENT_NOT_DIRECTLY_INFERABLE",
+                "SOURCE_DOCUMENT_REQUIRES_MATERIALIZE",
                 f"Material {mid} is a source_document; materialize it before inference",
             )
 
@@ -83,11 +90,18 @@ async def expand_for_state(
             "PROTOCOL_COMPOSITE_SEQUENCE_UNSUPPORTED",
             "Frozen ProtocolProfile does not certify composite multimodal sequences",
         )
+    allowed_interleaved = set(profile.get("composite_interleaved_part_kinds") or ())
+    if not {"text", "image"}.issubset(allowed_interleaved) and "text" not in allowed_interleaved:
+        raise ProviderRequestError(
+            "PROTOCOL_COMPOSITE_SEQUENCE_UNSUPPORTED",
+            "Frozen ProtocolProfile composite_interleaved_part_kinds is invalid",
+        )
 
     slots: list[dict[str, Any]] = []
     bind_ids: list[str] = []
     parent_sha_by_id: dict[str, str] = {}
     visual_count = 0
+    max_part_visuals = int(getattr(settings, "material_max_composite_visuals_per_part", 64) or 64)
     max_total_visuals = int(getattr(settings, "material_max_total_visuals_per_request", 128) or 128)
 
     for mid in effective_ids:
@@ -126,14 +140,27 @@ async def expand_for_state(
         loc = ObjectLocation(storage_id=obj["storage_id"], bucket=obj["bucket"], key=obj["object_key"])
         raw_bytes = await storage.get(loc.storage_id).get_bytes(loc)
         actual_sha = hashlib.sha256(raw_bytes).hexdigest()
-        if obj.get("sha256") and actual_sha != obj.get("sha256"):
+        if (obj.get("sha256") and actual_sha != obj.get("sha256")) or (
+            row.get("sha256") and actual_sha != row.get("sha256")
+        ):
             raise ProviderRequestError("COMPOSITE_OBJECT_CHECKSUM_MISMATCH", f"Composite object {composite_oid} sha256 mismatch")
 
-        payload = validate_composite_payload(json.loads(raw_bytes.decode("utf-8")))
+        try:
+            payload = validate_composite_payload(json.loads(raw_bytes.decode("utf-8")))
+        except (UnicodeDecodeError, json.JSONDecodeError, ParseValidationError) as exc:
+            raise ProviderRequestError(
+                "COMPOSITE_PAYLOAD_INVALID",
+                f"Composite material {mid} payload is malformed: {exc}",
+            ) from exc
         parent_sha = str(row.get("sha256") or actual_sha)
         parent_sha_by_id[mid] = parent_sha
 
-        lineage = await repo.get_material_lineage(parent_material_id=mid, relation="composite_child")
+        lineage = await repo.get_material_lineage(
+            tenant_id=tenant_id,
+            conversation_hash=conversation_hash,
+            parent_material_id=mid,
+            relation="composite_child",
+        )
         authorized_children = {str(lr["child_material_id"]) for lr in lineage if lr.get("child_material_id")}
 
         child_ids = [
@@ -152,6 +179,7 @@ async def expand_for_state(
             if cache is not None:
                 cache.materials_by_id.update(loaded_children)
 
+        part_visual_count = 0
         for item in payload["items"]:
             ikind = item.get("kind")
             if ikind == "text":
@@ -167,6 +195,12 @@ async def expand_for_state(
                     )
             elif ikind == "material_ref":
                 cid = str(item["material_id"])
+                part_visual_count += 1
+                if part_visual_count > max_part_visuals:
+                    raise ProviderRequestError(
+                        "MATERIAL_VISUAL_LIMIT_EXCEEDED",
+                        f"Composite {mid} visual count exceeded per-part limit ({max_part_visuals})",
+                    )
                 visual_count += 1
                 if visual_count > max_total_visuals:
                     raise ProviderRequestError(
@@ -184,10 +218,21 @@ async def expand_for_state(
                         "COMPOSITE_CHILD_UNAVAILABLE",
                         f"Visual child {cid} referenced by composite {mid} is unavailable",
                     )
+                if item.get("sha256") and crow.get("sha256") != item.get("sha256"):
+                    raise ProviderRequestError(
+                        "COMPOSITE_CHILD_CHECKSUM_MISMATCH",
+                        f"Visual child {cid} sha256 differs from composite payload",
+                    )
                 if crow.get("material_kind") in {"source_document", "multimodal_sequence"}:
                     raise ProviderRequestError(
                         "COMPOSITE_CHILD_KIND_INVALID",
                         f"Composite child {cid} has disallowed nested kind {crow.get('material_kind')}",
+                    )
+                media_kind = str(item.get("media_kind") or "image")
+                if allowed_interleaved and media_kind not in allowed_interleaved:
+                    raise ProviderRequestError(
+                        "PROTOCOL_COMPOSITE_SEQUENCE_UNSUPPORTED",
+                        f"Protocol does not allow composite interleaved media kind {media_kind}",
                     )
                 slots.append(
                     {
@@ -211,6 +256,15 @@ async def expand_for_state(
         "slots": slots,
     }
     state.expanded_bind_material_ids = bind_ids
+    log_info(
+        logger,
+        "composite_material_expanded",
+        request_id=str(getattr(state, "request_id", "") or ""),
+        session_id=str(getattr(state, "session_id", "") or ""),
+        slot_count=len(slots),
+        visual_count=visual_count,
+        bind_material_count=len(bind_ids),
+    )
 
 
 def build_sealed_ordered_parts(

@@ -46,10 +46,15 @@ def validate_composite_capability(profile):
     enabled = profile.get("supports_composite_multimodal_sequence", False)
     versions = tuple(profile.get("supported_material_placement_versions") or ("material-placement/2",))
     kinds = tuple(profile.get("composite_interleaved_part_kinds") or ())
-    registered = COMPOSITE_SEQUENCE_CAPABILITIES.get(profile.get("protocol"))
+    protocol = str(profile.get("protocol") or "").strip().lower()
+    registered = COMPOSITE_SEQUENCE_CAPABILITIES.get(protocol)
     if type(enabled) is not bool:
         raise ValueError("Composite multimodal sequence support flag must be a boolean")
     if enabled:
+        from app.protocol_adapters.factory import IMPLEMENTED_PROTOCOLS
+
+        if protocol not in IMPLEMENTED_PROTOCOLS:
+            raise ValueError(f"Composite multimodal sequence requires an implemented protocol adapter: {protocol}")
         if not registered or kinds != registered:
             raise ValueError("Composite multimodal sequence requires a registered interleaved Part projection")
         if "material-placement/3" not in versions:

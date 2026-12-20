@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+import hashlib
 from typing import Any, AsyncIterator
 
-from app.persistence.object_storage import ObjectLocation
+from app.persistence.object_storage import ObjectIntegrityError, ObjectLocation
 from app.config import Settings
 from app.supabase import SupabaseBackend
 
@@ -33,6 +34,16 @@ class SupabaseObjectStorage:
     async def get_bytes(self, location: ObjectLocation) -> bytes:
         self._check(location)
         return await self.backend.storage_get(location.key)
+
+    async def read_verified_bytes(self, location: ObjectLocation, expected_sha256: str) -> bytes:
+        data = await self.get_bytes(location)
+        actual = hashlib.sha256(data).hexdigest()
+        expected = str(expected_sha256 or "").strip().lower()
+        if not expected or actual != expected:
+            raise ObjectIntegrityError(
+                f"MATERIAL_INTEGRITY_MISMATCH: key={location.key} expected={expected[:16]} actual={actual[:16]}"
+            )
+        return data
 
     async def get_stream(self, location: ObjectLocation) -> AsyncIterator[bytes]:
         yield await self.get_bytes(location)

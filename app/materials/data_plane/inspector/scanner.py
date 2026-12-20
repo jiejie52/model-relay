@@ -5,7 +5,7 @@ from typing import Any
 
 from app.config import Settings
 from app.materials.data_plane.parsing.integrity import ParseValidationError
-from app.persistence.object_storage import ObjectLocation, StorageRegistry
+from app.persistence.object_storage import ObjectIntegrityError, ObjectLocation, StorageRegistry
 from app.v2_repository import RelayV2Repository
 
 
@@ -78,7 +78,17 @@ class MaterialScanner:
             if not obj:
                 raise ParseValidationError("IR_SEQUENCE_OBJECT_MISSING", "IR sequence object not found", status_code=404)
             loc = ObjectLocation(storage_id=obj["storage_id"], bucket=obj["bucket"], key=obj["object_key"])
-            raw = await self.storage.get(loc.storage_id).get_bytes(loc)
+            try:
+                raw = await self.storage.get(loc.storage_id).read_verified_bytes(
+                    loc,
+                    expected_sha256=str(obj.get("sha256") or ""),
+                )
+            except ObjectIntegrityError as exc:
+                raise ParseValidationError(
+                    "MATERIAL_INTEGRITY_MISMATCH",
+                    str(exc),
+                    status_code=500,
+                ) from exc
 
             for line in raw.decode("utf-8").splitlines():
                 if not line.strip():
