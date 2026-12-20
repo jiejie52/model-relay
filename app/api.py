@@ -329,7 +329,7 @@ async def relay_http_logging(request: Request, call_next):
     # A long API request may outlive the Worker's short active grace window. A
     # second debounced signal after completion closes the enqueue/wake race without
     # adding latency to the caller-facing response path.
-    if should_wake_worker and wake_notifier is not None and not is_read_only_data_plane:
+    if should_wake_worker and wake_notifier is not None and not is_data_plane_request:
         wake_notifier.notify(reason="api-request-complete")
     return response
 
