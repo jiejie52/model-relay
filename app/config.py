@@ -212,7 +212,7 @@ class Settings(BaseSettings):
     material_inline_prefetch_budget_bytes: int = Field(default=64 * 1024 * 1024, ge=1024 * 1024, le=256 * 1024 * 1024, alias="MATERIAL_INLINE_PREFETCH_BUDGET_BYTES")
     material_scan_max_pattern_chars: int = Field(default=500, ge=16, le=1024, alias="MATERIAL_SCAN_MAX_PATTERN_CHARS")
     material_scan_regex_timeout_seconds: float = Field(default=0.05, gt=0.0, le=5.0, alias="MATERIAL_SCAN_REGEX_TIMEOUT_SECONDS")
-    material_scan_timeout_seconds: float = Field(default=10.0, gt=0.0, le=60.0, alias="MATERIAL_SCAN_TIMEOUT_SECONDS")
+    material_scan_timeout_seconds: float = Field(default=60.0, gt=0.0, le=60.0, alias="MATERIAL_SCAN_TIMEOUT_SECONDS")
     material_scan_max_hits: int = Field(default=500, ge=1, le=2000, alias="MATERIAL_SCAN_MAX_HITS")
     material_slice_default_max_bytes: int = Field(default=64 * 1024, ge=1024, le=512 * 1024, alias="MATERIAL_SLICE_DEFAULT_MAX_BYTES")
     material_slice_hard_max_bytes: int = Field(default=256 * 1024, ge=4 * 1024, le=2 * 1024 * 1024, alias="MATERIAL_SLICE_HARD_MAX_BYTES")

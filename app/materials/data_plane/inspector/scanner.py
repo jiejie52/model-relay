@@ -312,7 +312,7 @@ class MaterialScanner:
             else max(16, min(int(context_chars or 80), 120))
         )
         unit_timeout = float(self.settings.material_scan_regex_timeout_seconds)
-        total_timeout = float(getattr(self.settings, "material_scan_timeout_seconds", 10.0) or 10.0)
+        total_timeout = float(getattr(self.settings, "material_scan_timeout_seconds", 60.0) or 60.0)
         deadline = started_mono + total_timeout
 
         mat_map = await self.repo.get_materials_map(
