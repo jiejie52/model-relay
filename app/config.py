@@ -7,7 +7,7 @@ from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
-RELAY_VERSION = "11.3.0"
+RELAY_VERSION = "11.3.1"
 BUILD_GIT_SHA = os.getenv("BUILD_GIT_SHA", "unknown")
 
 
