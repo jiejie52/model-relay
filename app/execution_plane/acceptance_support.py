@@ -177,7 +177,7 @@ def _validation_error_summary(exc: ValidationError) -> list[dict[str, Any]]:
     structural location/type/message required for operations.
     """
     summary: list[dict[str, Any]] = []
-    for item in exc.errors(include_url=False):
+    for item in exc.errors(include_url=False, include_input=False, include_context=False):
         summary.append(
             {
                 "loc": [str(part) for part in item.get("loc", ())],

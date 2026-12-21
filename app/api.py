@@ -275,7 +275,7 @@ async def _redacted_validation_exception_handler(request: Request, exc: RequestV
             "type": item.get("type"),
             "msg": item.get("msg"),
         }
-        for item in exc.errors(include_url=False, include_input=False, include_context=False)
+        for item in exc.errors()
     ]
     log_warning(
         logger,
